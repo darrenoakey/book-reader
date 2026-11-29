@@ -36,3 +36,31 @@ Diagnose with `greenline status` and `greenline doctor` (`--fix` to reconcile).
 - **First-time real casting recording suites, full integration qualification, model downloads and backend initialization must run detached with durable logs/verdict files; use agent sleep between bounded observations.** Never hold an agent turn while they run, poll in a loop, or repeatedly retry an unchanged failed gate. Warm content-addressed casting recordings make subsequent gates fast.
 - Historical frozen-cast QA must use the original byte-identical source prefix from the append ledger when the live source was extended. Verify its original SHA; never update the historical assertion to bless a different text.
 - Ruff is pinned in `requirements.txt`: minor-version differences changed `tomllib` import classification between worktree and gate. Qualify with the pinned version; never suppress lint or mix tool versions to claim green.
+
+## Audiobook re-render must run DETACHED and be slept on
+
+`./run audiobook <title> ...` starts a durable worker (pipeline_pid in `./run audiobook --status`)
+running the whole pipeline: characters -> voices_desc -> voices_clone (breeze TTS via arbiter,
+~2-3 min PER character x ~29) -> scripts (scriptor attribution) -> audio (yue2 music per song
+~8 min EACH + TTS synthesis of ~3000 lines) -> m4b. A full re-render is 1.5-3 HOURS. ALWAYS launch
+detached (`nohup ./run audiobook ... &`) and monitor via `./run audiobook --status` +
+`output/<project>/audiobook-worker.log`, using the `sleep` tool for LONG intervals (the render
+runs independently of the agent turn). NEVER poll it every few minutes inside a turn.
+
+## 35b-via-shim render deadlocks: keep the shim timeout short
+
+The book-reader LLM client has no request timeout of its own, so a hung 35b call through the
+11436 structured-output shim (so_shim.py on boringstack) freezes the render worker indefinitely
+(CPU 0, no network, log stale). Keep the shim's urllib timeout SHORT (120s, not 300s) so a hung
+35b call fails fast and the worker retries. If a render worker shows CPU frozen + no network +
+worker log mtime > 6 min stale, it is deadlocked: `kill -9 <pipeline_pid>` and re-run
+`./run audiobook ...` — it resumes from cache (voices/scripts/songs already generated).
+
+## Real-integration test files must run detached when the arbiter is busy
+
+`src/hour_runner_test.py` and `src/arbiter_tts_test.py` make real tts-breeze calls through the
+arbiter, which runs ONE tts-breeze job at a time. Behind a live audiobook render (40-line batches,
+~3-6 min each) they wait many minutes. Never run them inline in an agent turn: launch them in a
+new session (`python3 -c "import subprocess;subprocess.Popen([...],start_new_session=True)"`; a
+plain `nohup ... &` dies with the turn's process group), log to a file, and sleep. Cancel a stopped
+render's orphaned batches (`ArbiterClient().cancel(job_id)`) before qualifying.

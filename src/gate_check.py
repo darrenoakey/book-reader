@@ -327,7 +327,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/music_gen.py": ("src/music_gen_test.py", "src/audio_synth_song_test.py", "src/m4b_music_test.py"),
     "src/music_gen_test.py": ("src/music_gen_test.py",),
     "src/m4b_music_test.py": ("src/m4b_music_test.py",),
-    "src/breeze_voices.py": ("src/hour_runner_test.py", "src/breeze_voices_test.py"),
+    "src/breeze_voices.py": ("src/hour_runner_test.py", "src/breeze_voices_test.py", "src/voice_pitch_test.py"),
     "src/kokoro_voices.py": ("src/kokoro_voices_test.py", "src/kokoro_f0_table_test.py", "src/cast_plan_test.py", "src/cast_plan_module_test.py"),
     "src/breeze_voices_test.py": ("src/breeze_voices_test.py",),
     "src/movie_storyboard.py": ("src/movie_storyboard_test.py",),
@@ -358,7 +358,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
     # step, constrains the cast-plan narrator row, and is consulted per request
     "src/narrator_voice.py": (
         "src/narrator_voice_test.py", "src/voice_description_test.py", "src/cast_plan_test.py",
-        "src/series_voices_test.py", "src/audiobook_request_test.py",
+        "src/series_voices_test.py", "src/audiobook_request_test.py", "src/voice_pitch_test.py",
     ),
     "src/narrator_voice_test.py": ("src/narrator_voice_test.py",),
     # the detached real-synthesis proof is exercised by the policy's own suite
@@ -366,6 +366,9 @@ IMPACT: dict[str, tuple[str, ...]] = {
     # the shared media-binary resolver every rendering module executes
     "src/media_tools.py": ("src/media_tools_test.py", "src/audio_synth_test.py", "src/m4b_assemble_test.py", "src/audiobook_verify_test.py", "src/audiobook_request_test.py", "src/hour_continue_test.py", "src/movie_assemble_test.py", "src/m4b_music_test.py", "src/music_gen_test.py"),
     "src/media_tools_test.py": ("src/media_tools_test.py",),
+    # measured reference-clip pitch vs cast profile, enforced by the Breeze voices step
+    "src/voice_pitch.py": ("src/voice_pitch_test.py", "src/breeze_voices_test.py", "src/hour_runner_test.py"),
+    "src/voice_pitch_test.py": ("src/voice_pitch_test.py",),
 }
 
 
@@ -388,6 +391,7 @@ MOVIE_PATHS.update({
     "src/role_aliases.py", "src/role_aliases_test.py", "src/cast_plan_age_test.py",
     # series biography + explicit speaking-voice evidence (Feature F)
     "src/series_bio.py", "src/series_bio_test.py", "src/voice_evidence.py", "src/voice_evidence_test.py",
+    "src/voice_pitch.py", "src/voice_pitch_test.py",
 })
 
 # Song-detector recordings contain only real backend responses; changes re-run their consumer.

@@ -25,12 +25,44 @@ from pathlib import Path
 # ~15 words with a natural intensity shift; short clips clone best.
 REFERENCE_TEXT = "Listen to me. I have waited my whole life for this moment, and I am not giving up now."
 
+# Fresh designs per character before a clip that keeps contradicting its
+# profile's measured pitch fails the voices step instead of being used.
+MAX_DESIGN_ATTEMPTS = 4
+SEED_STRIDE = 7919
+
+
+# ##################################################################
+# design checked clip
+# design until the measured pitch fits the profile; never keep a failing clip
+def _design_checked(char_id: str, description: str, profile: dict | None, ref_wav: Path, seed: int) -> float | None:
+    from src.arbiter_tts import tts_breeze_design_to_file
+    from src.voice_pitch import pitch_violations
+
+    rejected = []
+    for attempt in range(MAX_DESIGN_ATTEMPTS):
+        tts_breeze_design_to_file(
+            description=description,
+            text=REFERENCE_TEXT,
+            output_path=ref_wav,
+            seed=seed + attempt * SEED_STRIDE,
+        )
+        measured, problems = pitch_violations(ref_wav, profile)
+        if not problems:
+            return measured
+        rejected.append(f"attempt {attempt + 1}: {'; '.join(problems)}")
+        print(f"    {char_id}: rejected designed clip ({'; '.join(problems)})")
+    ref_wav.unlink(missing_ok=True)
+    raise ValueError(
+        f"breeze voice design for {char_id} never matched its profile after {MAX_DESIGN_ATTEMPTS} attempts: "
+        + " | ".join(rejected)
+    )
+
 
 # ##################################################################
 # prepare breeze voices
 # design one reference clip per character (or only the `only` ids); returns breeze_voices.json path
 def prepare_breeze_voices(output_dir: Path, only: set[str] | None = None) -> Path:
-    from src.arbiter_tts import tts_breeze_design_to_file
+    from src.voice_pitch import pitch_violations, profile_for
 
     voices_json = output_dir / "voices.json"
     if not voices_json.exists():
@@ -38,7 +70,7 @@ def prepare_breeze_voices(output_dir: Path, only: set[str] | None = None) -> Pat
     descriptions = json.loads(voices_json.read_text(encoding="utf-8"))
     from src.voice_assets import require_current_descriptions
 
-    require_current_descriptions(output_dir)
+    plan = require_current_descriptions(output_dir)
 
     voices_dir = output_dir / "voices"
     voices_dir.mkdir(parents=True, exist_ok=True)
@@ -54,6 +86,7 @@ def prepare_breeze_voices(output_dir: Path, only: set[str] | None = None) -> Pat
             continue
         ref_wav = voices_dir / f"{char_id}.wav"
         description = (info or {}).get("description") or "A clear neutral voice."
+        profile = profile_for(output_dir, char_id, description, plan)
         if char_id in manifest and ref_wav.exists() and ref_wav.stat().st_size >= 100:
             existing = manifest[char_id]
             if existing.get("description") != description:
@@ -68,26 +101,36 @@ def prepare_breeze_voices(output_dir: Path, only: set[str] | None = None) -> Pat
                     f"manifest entry to recast: old={existing.get('description')!r} "
                     f"new={description!r}"
                 )
+            _, problems = pitch_violations(ref_wav, profile)
+            if problems:
+                # A materialized clip that speaks outside its profile (a design
+                # that ignored its instruction, or a clip carried forward under
+                # a new description) must never clone another line.
+                raise ValueError(
+                    f"breeze reference clip for {char_id} contradicts its profile: {'; '.join(problems)}. "
+                    f"Archive voices/{char_id}.wav, its manifest entry and the rendered audio to redesign it."
+                )
             continue
         from src.series_voices import copy_parent_reference
 
         inherited = copy_parent_reference(output_dir, char_id, description)
         if inherited is not None:
-            print(f"  breeze voice {index + 1}/{len(descriptions)}: {char_id} (series voice reused)")
-            manifest[char_id] = inherited
-            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-            continue
+            measured, problems = pitch_violations(ref_wav, profile)
+            if not problems:
+                print(f"  breeze voice {index + 1}/{len(descriptions)}: {char_id} (series voice reused)")
+                manifest[char_id] = {**inherited, **({"median_f0_hz": round(measured, 1)} if measured else {})}
+                manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+                continue
+            # the earlier book's clip is wrong for this profile; design afresh
+            print(f"    {char_id}: series clip rejected ({'; '.join(problems)}); designing fresh")
+            ref_wav.unlink(missing_ok=True)
         print(f"  breeze voice {index + 1}/{len(descriptions)}: {char_id}")
-        tts_breeze_design_to_file(
-            description=description,
-            text=REFERENCE_TEXT,
-            output_path=ref_wav,
-            seed=1000 + index,
-        )
+        measured = _design_checked(char_id, description, profile, ref_wav, 1000 + index)
         manifest[char_id] = {
             "ref_wav": str(ref_wav.relative_to(output_dir)),
             "ref_text": REFERENCE_TEXT,
             "description": description,
+            **({"median_f0_hz": round(measured, 1)} if measured else {}),
         }
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 

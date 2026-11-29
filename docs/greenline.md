@@ -126,3 +126,13 @@ the Boringstack 35b (`10.0.0.42:11436`). These retry forever against a degraded
 primary (HTTP 501/000) and hang the gate. Always run `greenline submit`
 DETACHED and sleep on it; confirm the 35b primary answers a real
 `/v1/chat/completions` (not just ICMP) before submitting.
+
+## Audiobook re-render must run detached and be slept on
+
+`./run audiobook <title> ...` starts a worker (pipeline_pid in `./run audiobook --status`)
+that runs the whole pipeline: characters -> voices_desc (35b via 11436 shim) ->
+voices_clone (breeze TTS via arbiter, ~2-3 min PER character x ~29 = 60-90 min) ->
+scripts -> audio (TTS per line) -> m4b. A full re-render is 1.5-3 hours. ALWAYS launch
+it detached (`nohup ./run audiobook ... &`) and monitor via `./run audiobook --status`
+plus `output/<project>/audiobook-worker.log` with the `sleep` tool between checks. Never
+poll it in a tight loop inside one turn.

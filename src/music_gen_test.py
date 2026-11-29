@@ -142,3 +142,10 @@ def test_loudness_match_resamples_and_preserves_duration(tmp_path: Path) -> None
     ).stdout
     assert "sample_rate=24000" in probe
     assert "channels=1" in probe
+
+
+@pytest.mark.parametrize("lyrics", ["", "   ", None])
+def test_generate_rejects_missing_lyrics_locally(tmp_path: Path, lyrics) -> None:
+    with pytest.raises(music_gen.MusicGenerationError, match="requires non-empty lyrics; provide authored instrumental assets"):
+        music_gen.generate(tmp_path, sid="invalid-empty-lyrics", style="instrumental", lyrics=lyrics, seed=1, kind="bed")
+    assert not (tmp_path / "music").exists()

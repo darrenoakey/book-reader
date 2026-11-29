@@ -1,4 +1,6 @@
+import hashlib
 import json
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -26,6 +28,91 @@ STINGER_SEED = 42011
 # music assets (yue2) are opt-in so unit tests and non-music runs never touch
 # the GPU; the pipeline's m4b step enables them explicitly.
 GENERATE_MUSIC_ASSETS = False
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _wav_info(path: Path) -> tuple[int, int]:
+    probe = subprocess.run(
+        [ffprobe(), "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "stream=sample_rate,duration_ts,time_base:format=format_name", "-of", "json", str(path)],
+        capture_output=True, text=True, check=False, timeout=120,
+    )
+    try:
+        data = json.loads(probe.stdout)
+        stream = data["streams"][0]
+        rate = int(stream["sample_rate"])
+        numerator, denominator = map(int, stream["time_base"].split("/"))
+        frames = round(int(stream["duration_ts"]) * numerator * rate / denominator)
+        if probe.returncode or data["format"]["format_name"] != "wav" or rate <= 0 or frames <= 0:
+            raise ValueError
+    except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError) as error:
+        raise ValueError(f"Invalid or empty WAV: {path}") from error
+    decoded = subprocess.run(
+        [ffmpeg(), "-v", "error", "-xerror", "-i", str(path), "-progress", "pipe:1", "-f", "null", "-"],
+        capture_output=True, text=True, check=False, timeout=300,
+    )
+    durations = re.findall(r"^out_time_us=(\d+)$", decoded.stdout, re.MULTILINE)
+    if decoded.returncode or not durations or int(durations[-1]) <= 0:
+        raise ValueError(f"Undecodable or empty WAV: {path}")
+    return rate, frames
+
+
+def _authored_assets(output_dir: Path) -> dict[str, Path] | None:
+    manifest = output_dir / "music_assets.json"
+    if not manifest.exists() and not manifest.is_symlink():
+        return None
+    try:
+        if not manifest.resolve().is_relative_to(output_dir.resolve()):
+            raise ValueError("manifest escapes project")
+        data = json.loads(manifest.read_text())
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+            raise ValueError("invalid version")
+        root = output_dir.resolve()
+        assets = {}
+        for name in ("intro_bed", "chapter_marker"):
+            record = data[name]
+            path = record["path"]
+            expected = record["sha256"]
+            if not isinstance(path, str) or not path or Path(path).is_absolute():
+                raise ValueError(f"invalid {name} path")
+            if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise ValueError(f"invalid {name} hash")
+            asset = (root / path).resolve()
+            if not asset.is_relative_to(root) or not asset.is_file():
+                raise ValueError(f"missing or escaped {name}")
+            if _sha256(asset) != expected:
+                raise ValueError(f"{name} hash mismatch")
+            _wav_info(asset)
+            assets[name] = asset
+        return assets
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Invalid music_assets.json: {error}") from error
+
+
+def _authored_cache_inputs(
+    output_dir: Path, title: str, author: str, max_chapters: int,
+    cover_path: Path | None, require_generated_cover: bool,
+) -> dict:
+    audio_dir = output_dir / "audio"
+    receipt = output_dir / "intro_bed_receipt.json"
+    return {
+        "version": 1,
+        "title": title,
+        "author": author,
+        "max_chapters": max_chapters,
+        "require_generated_cover": require_generated_cover,
+        "cover": [cover_path.name, _sha256(cover_path)] if cover_path else None,
+        "music_manifest_sha256": _sha256(output_dir / "music_assets.json"),
+        "intro_receipt_sha256": _sha256(receipt) if receipt.is_file() else None,
+        "audio": {p.name: _sha256(p) for p in sorted(audio_dir.glob("*.wav")) if p.is_file()},
+    }
 
 
 # ##################################################################
@@ -110,6 +197,9 @@ def marker_path(audio_dir: Path) -> Path | None:
 # generate the once-per-book chapter stinger via yue2 into audio/stinger.wav;
 # on any failure fall back to the synthesized chime so a marker always exists.
 def generate_stinger(output_dir: Path) -> Path:
+    assets = _authored_assets(output_dir)
+    if assets is not None:
+        return assets["chapter_marker"]
     audio_dir = output_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     stinger_path = audio_dir / "stinger.wav"
@@ -143,32 +233,66 @@ def generate_stinger(output_dir: Path) -> Path:
 # duration change so the intro timeline stays valid. Omit it silently (one log
 # line) if the bed cannot be generated or the intro is absent.
 def apply_intro_bed(output_dir: Path) -> None:
-    audio_dir = output_dir / "audio"
-    intro_wav = audio_dir / "00-intro.wav"
+    assets = _authored_assets(output_dir)
+    intro_wav = output_dir / "audio" / "00-intro.wav"
     if not intro_wav.is_file():
         return
     from src import music_gen
     from src.media_tools import duck_mix
 
-    try:
-        bed = music_gen.generate(
-            output_dir,
-            sid=music_gen.song_id(style=INTRO_BED_STYLE, lyrics="", seed=INTRO_BED_SEED, kind="bed"),
-            style=INTRO_BED_STYLE,
-            lyrics="",
-            seed=INTRO_BED_SEED,
-            kind="bed",
-            title="intro bed",
-        )
-    except music_gen.MusicGenerationError as error:
-        print(f"  intro bed unavailable, omitting it ({error})")
+    if assets is None:
+        try:
+            bed = music_gen.generate(
+                output_dir,
+                sid=music_gen.song_id(style=INTRO_BED_STYLE, lyrics="", seed=INTRO_BED_SEED, kind="bed"),
+                style=INTRO_BED_STYLE, lyrics="", seed=INTRO_BED_SEED, kind="bed", title="intro bed",
+            )
+        except music_gen.MusicGenerationError as error:
+            print(f"  intro bed unavailable, omitting it ({error})")
+            return
+        tmp = intro_wav.with_name(".00-intro.bed.wav")
+        try:
+            duck_mix(intro_wav, bed, tmp)
+            tmp.replace(intro_wav)
+        finally:
+            tmp.unlink(missing_ok=True)
         return
-    tmp = intro_wav.with_name(".00-intro.bed.wav")
-    try:
-        duck_mix(intro_wav, bed, tmp)
-        tmp.replace(intro_wav)
-    finally:
-        tmp.unlink(missing_ok=True)
+
+    bed = assets["intro_bed"]
+    receipt_path = output_dir / "intro_bed_receipt.json"
+    current = _sha256(intro_wav)
+    rate, frames = _wav_info(intro_wav)
+    recipe = {"version": 1, "bed_volume": 0.35, "fade_out": 2.0, "sample_rate": rate,
+              "frames": frames, "algorithm": "duck_mix-v1"}
+    binding = {"bed_sha256": _sha256(bed), "recipe": recipe}
+    if receipt_path.exists():
+        try:
+            receipt = json.loads(receipt_path.read_text())
+            if not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in binding.items()):
+                raise ValueError("intro bed binding changed")
+            if current == receipt["mixed_sha256"]:
+                return
+            if current != receipt["input_sha256"]:
+                raise ValueError("intro does not match its receipt")
+        except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
+            raise ValueError("invalid intro bed receipt") from error
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".intro-mix-") as directory:
+        work = Path(directory)
+        mixed = work / "mixed.wav"
+        exact = work / "exact.wav"
+        duck_mix(intro_wav, bed, mixed, bed_volume=0.35, fade_out=2.0, sample_rate=rate)
+        result = subprocess.run(
+            [ffmpeg(), "-v", "error", "-y", "-i", str(mixed), "-af",
+             f"apad,atrim=end_sample={frames}", str(exact)],
+            capture_output=True, text=True, check=False,
+        )
+        if result.returncode or _wav_info(exact) != (rate, frames):
+            raise RuntimeError(f"intro bed frame correction failed: {result.stderr}")
+        receipt = {**binding, "input_sha256": current, "mixed_sha256": _sha256(exact)}
+        pending = work / "receipt.json"
+        pending.write_text(json.dumps(receipt, indent=2) + "\n")
+        pending.replace(receipt_path)
+        exact.replace(intro_wav)
 
 
 # ##################################################################
@@ -304,6 +428,10 @@ def assemble_m4b(
     audio_dir = output_dir / "audio"
     if not audio_dir.exists():
         raise ValueError("audio directory not found")
+    authored = _authored_assets(output_dir)
+    cache_path = output_dir / "authored_m4b_cache.json"
+    if authored is None and cache_path.exists():
+        raise ValueError("authored music manifest missing")
     book_name = output_dir.name
     m4b_path = output_dir / f"{book_name}.m4b"
     manifest = output_dir / AUDIOBOOK_ASSEMBLY_NAME
@@ -321,28 +449,42 @@ def assemble_m4b(
         if m4b_path.is_file() and manifest.is_file():
             prior = json.loads(manifest.read_text())
             if (
-                manifest_is_intact(prior)
+                authored is None
+                and manifest_is_intact(prior)
                 and (prior.get("title"), prior.get("author"), prior.get("cover_sha256")) == (title, author, cover_sha256)
                 and prior.get("m4b_sha256") == sha256_file(m4b_path)
             ):
                 return m4b_path
-    elif m4b_path.exists():
+    elif m4b_path.exists() and authored is None:
         return m4b_path
     chapter_files = sorted(
         f
         for f in audio_dir.glob("*.wav")
         if not f.stem.endswith(".announce") and f.stem not in {"chime", "stinger"}
+        and (authored is None or (not f.name.startswith(".") and f.resolve() not in authored.values()))
     )
     if max_chapters > 0:
         chapter_files = chapter_files[:max_chapters]
     if not chapter_files:
         raise ValueError("No chapter audio files found")
+    if (authored is not None and cache_path.exists() and (audio_dir / "00-intro.wav").is_file()
+            and not (output_dir / "intro_bed_receipt.json").is_file()):
+        raise ValueError("authored intro receipt missing")
     music_assets = GENERATE_MUSIC_ASSETS if generate_music_assets is None else generate_music_assets
-    if music_assets:
+    chime_path = None
+    if music_assets or authored is not None:
         apply_intro_bed(output_dir)
-        generate_stinger(output_dir)
+        chime_path = generate_stinger(output_dir)
+    if authored is not None and m4b_path.is_file() and cache_path.is_file():
+        try:
+            cache = json.loads(cache_path.read_text())
+            inputs = _authored_cache_inputs(output_dir, title, author, max_chapters, cover_path, require_generated_cover)
+            if cache == {"inputs": inputs, "m4b_sha256": _sha256(m4b_path)}:
+                return m4b_path
+        except (OSError, ValueError, TypeError):
+            pass
     generate_all_announcements(output_dir, title, chapter_files)
-    chime_path = marker_path(audio_dir) or (audio_dir / "chime.wav")
+    chime_path = chime_path or marker_path(audio_dir) or (audio_dir / "chime.wav")
     with tempfile.TemporaryDirectory() as tmpdir:
         work_dir = Path(tmpdir)
         chapter_silence_path = work_dir / "chapter_silence.wav"
@@ -445,4 +587,9 @@ def assemble_m4b(
                 "m4b_sha256": sha256_file(m4b_path),
             }
             write_json(manifest, {**assembly, "fingerprint": canonical_digest(assembly)})
+    if authored is not None:
+        from src.audiobook_request import write_json
+
+        inputs = _authored_cache_inputs(output_dir, title, author, max_chapters, cover_path, require_generated_cover)
+        write_json(cache_path, {"inputs": inputs, "m4b_sha256": _sha256(m4b_path)})
     return m4b_path

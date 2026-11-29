@@ -37,6 +37,12 @@ Diagnose with `greenline status` and `greenline doctor` (`--fix` to reconcile).
 - Historical frozen-cast QA must use the original byte-identical source prefix from the append ledger when the live source was extended. Verify its original SHA; never update the historical assertion to bless a different text.
 - Ruff is pinned in `requirements.txt`: minor-version differences changed `tomllib` import classification between worktree and gate. Qualify with the pinned version; never suppress lint or mix tool versions to claim green.
 
+## Authored instrumental assets
+
+- The deployed YuE2 adapter requires non-empty lyrics. Empty-lyrics instrumental requests must fail locally before a GPU submission; supply real, provenance-bound instrumental assets instead.
+- `music_assets.json` binds an authored intro bed and chapter marker by relative path and SHA-256. Missing, escaped or changed assets fail closed. Intro mixing records its source/result hashes and exact frame count, so a resume never mixes the bed twice.
+- Authored M4B cache reuse must bind the persistent audio inputs, music manifest, intro receipt and final bytes. Never disable all cache reuse merely because authored music is present.
+
 ## Interrupted audio resumes
 
 Bind each lexicon provenance sidecar at the atomic line-WAV write boundary, not after the entire book. Check the engine-declared frame count, not only PCM alignment. An unbound WAV is untrusted and must never be blessed after the fact. Close subprocess pipes in interruption tests after killing and waiting for the child.

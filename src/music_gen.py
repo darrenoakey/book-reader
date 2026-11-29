@@ -270,6 +270,8 @@ def generate(
     cached = cache_get(output_dir, sid)
     if cached is not None:
         return cached
+    if not isinstance(lyrics, str) or not lyrics.strip():
+        raise MusicGenerationError("YuE2 requires non-empty lyrics; provide authored instrumental assets instead")
     client = _client(60)
     params = {
         "force": True,

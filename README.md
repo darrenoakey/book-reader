@@ -95,3 +95,25 @@ storyboard filmstrip, and inline playback of the audiobook and movie.
 - **Images**: arbiter `qwen-image` (Qwen-Image-2.1, owner-sanctioned).
 - **LLM**: `src/llm.py` uses the machine-local configured primary; only failed ICMP reachability permits its verified loopback backup. Model identities and routing are in gitignored `local/config.toml`.
 - `local/config.toml` `[tts] engine = "breeze"` selects `breeze`, `kokoro`, or `qwen` (default Breeze).
+
+## Authored audiobook music
+
+A project can supply `music_assets.json` to use two existing WAV files instead
+of generating music. Both paths are relative to the project and must remain
+inside it; replace the example hashes with the full lowercase SHA-256 of each
+file (`shasum -a 256`). Additional provenance fields are permitted.
+
+```json
+{
+  "version": 1,
+  "intro_bed": {"path": "music/bed.wav", "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+  "chapter_marker": {"path": "audio/chime.wav", "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}
+}
+```
+
+Invalid, missing, empty, undecodable, escaped or hash-mismatched assets stop
+assembly. Without the manifest existing music behavior is unchanged. The
+project-root `intro_bed_receipt.json` binds the original intro, bed and mix
+recipe to the resulting intro; retries do not mix twice. To change the bed or
+recipe, restore the original unmixed intro and remove its receipt together.
+Keep original narration separately; no backup WAV belongs in `audio/`.

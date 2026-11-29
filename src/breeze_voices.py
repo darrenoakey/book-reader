@@ -19,6 +19,7 @@ on. Every character reads the same words; only the voice differs.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -32,22 +33,43 @@ SEED_STRIDE = 7919
 
 
 # ##################################################################
+# design attempt path
+# each attempt is its own content-addressed file (character, exact description,
+# seed): the design call reuses any existing output, so sharing one path would
+# re-measure the first clip instead of trying a new seed, and a finished attempt
+# can only ever be reused for the identical inputs.
+def design_attempt_path(output_dir: Path, char_id: str, description: str, seed: int) -> Path:
+    key = hashlib.sha256(json.dumps([char_id, description, seed, REFERENCE_TEXT]).encode("utf-8")).hexdigest()[:16]
+    return output_dir / "voices" / ".design" / f"{char_id}-{key}.wav"
+
+
+def design_seed(base_seed: int, attempt: int) -> int:
+    return base_seed + attempt * SEED_STRIDE
+
+
+# ##################################################################
 # design checked clip
 # design until the measured pitch fits the profile; never keep a failing clip
-def _design_checked(char_id: str, description: str, profile: dict | None, ref_wav: Path, seed: int) -> float | None:
+def _design_checked(
+    output_dir: Path, char_id: str, description: str, profile: dict | None, ref_wav: Path, seed: int
+) -> float | None:
     from src.arbiter_tts import tts_breeze_design_to_file
     from src.voice_pitch import pitch_violations
 
     rejected = []
     for attempt in range(MAX_DESIGN_ATTEMPTS):
+        candidate = design_attempt_path(output_dir, char_id, description, design_seed(seed, attempt))
+        candidate.parent.mkdir(parents=True, exist_ok=True)
         tts_breeze_design_to_file(
             description=description,
             text=REFERENCE_TEXT,
-            output_path=ref_wav,
-            seed=seed + attempt * SEED_STRIDE,
+            output_path=candidate,
+            seed=design_seed(seed, attempt),
         )
-        measured, problems = pitch_violations(ref_wav, profile)
+        measured, problems = pitch_violations(candidate, profile)
         if not problems:
+            ref_wav.parent.mkdir(parents=True, exist_ok=True)
+            candidate.replace(ref_wav)
             return measured
         rejected.append(f"attempt {attempt + 1}: {'; '.join(problems)}")
         print(f"    {char_id}: rejected designed clip ({'; '.join(problems)})")
@@ -119,7 +141,7 @@ def prepare_breeze_voices(output_dir: Path, only: set[str] | None = None) -> Pat
             print(f"    {char_id}: series clip rejected ({'; '.join(problems)}); designing fresh")
             ref_wav.unlink(missing_ok=True)
         print(f"  breeze voice {index + 1}/{len(descriptions)}: {char_id}")
-        measured = _design_checked(char_id, description, profile, ref_wav, 1000 + index)
+        measured = _design_checked(output_dir, char_id, description, profile, ref_wav, 1000 + index)
         manifest[char_id] = {
             "ref_wav": str(ref_wav.relative_to(output_dir)),
             "ref_text": REFERENCE_TEXT,

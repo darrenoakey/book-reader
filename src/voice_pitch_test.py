@@ -156,3 +156,45 @@ def test_materialized_voices_refuse_clip_that_contradicts_profile(tmp_path: Path
     with pytest.raises(ValueError, match="groghe contradicts its profile.*clone step"):
         require_materialized_voices(project, "breeze")
     require_materialized_voices(planned_project(tmp_path / "ok", 110.0), "breeze")
+
+
+# ##################################################################
+# unprepared project
+# the same rich-male plan with no clip or manifest entry yet, so the voices
+# step must design one; attempts are pre-placed as real clips at their
+# content-addressed paths, which the design call reuses without the network
+def unprepared_project(path: Path) -> Path:
+    project = planned_project(path, 110.0)
+    (project / "voices" / "groghe.wav").unlink()
+    (project / "breeze_voices.json").unlink()
+    return project
+
+
+def attempt_clip(project: Path, attempt: int, f0: float) -> Path:
+    from src.breeze_voices import design_attempt_path, design_seed
+
+    return voiced_wav(design_attempt_path(project, "groghe", MALE_DESCRIPTION, design_seed(1000, attempt)), f0)
+
+
+def test_design_retry_tries_a_new_seed_after_a_rejected_clip(tmp_path: Path) -> None:
+    project = unprepared_project(tmp_path / "book")
+    rejected = attempt_clip(project, 0, 215.0)
+    accepted_bytes = attempt_clip(project, 1, 110.0).read_bytes()
+    manifest = json.loads(prepare_breeze_voices(project).read_text())
+    assert (project / "voices" / "groghe.wav").read_bytes() == accepted_bytes
+    assert abs(manifest["groghe"]["median_f0_hz"] - 110.0) < 5
+    assert manifest["groghe"]["description"] == MALE_DESCRIPTION
+    assert rejected.is_file()
+    require_materialized_voices(project, "breeze")
+
+
+def test_design_fails_closed_when_every_seed_contradicts_profile(tmp_path: Path) -> None:
+    from src.breeze_voices import MAX_DESIGN_ATTEMPTS
+
+    project = unprepared_project(tmp_path / "book")
+    for attempt in range(MAX_DESIGN_ATTEMPTS):
+        attempt_clip(project, attempt, 200.0 + attempt * 5)
+    with pytest.raises(ValueError, match=f"never matched its profile after {MAX_DESIGN_ATTEMPTS} attempts"):
+        prepare_breeze_voices(project)
+    assert not (project / "voices" / "groghe.wav").exists()
+    assert not (project / "breeze_voices.json").exists()

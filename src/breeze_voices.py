@@ -62,6 +62,7 @@ def _design_checked(char_id: str, description: str, profile: dict | None, ref_wa
 # prepare breeze voices
 # design one reference clip per character (or only the `only` ids); returns breeze_voices.json path
 def prepare_breeze_voices(output_dir: Path, only: set[str] | None = None) -> Path:
+    from src.voice_assets import require_profile_pitch
     from src.voice_pitch import pitch_violations, profile_for
 
     voices_json = output_dir / "voices.json"
@@ -101,15 +102,8 @@ def prepare_breeze_voices(output_dir: Path, only: set[str] | None = None) -> Pat
                     f"manifest entry to recast: old={existing.get('description')!r} "
                     f"new={description!r}"
                 )
-            _, problems = pitch_violations(ref_wav, profile)
-            if problems:
-                # A materialized clip that speaks outside its profile (a design
-                # that ignored its instruction, or a clip carried forward under
-                # a new description) must never clone another line.
-                raise ValueError(
-                    f"breeze reference clip for {char_id} contradicts its profile: {'; '.join(problems)}. "
-                    f"Archive voices/{char_id}.wav, its manifest entry and the rendered audio to redesign it."
-                )
+            # a materialized clip that speaks outside its profile must never clone another line
+            require_profile_pitch(output_dir, char_id, description, plan)
             continue
         from src.series_voices import copy_parent_reference
 

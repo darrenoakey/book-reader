@@ -338,8 +338,9 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/character_analysis.py": ("src/character_analysis_test.py", "src/data_recovery_test.py", "src/relationships_test.py"),
     "src/casting_llm.py": ("src/casting_llm_test.py", "src/cast_plan_test.py"),
     "src/casting_llm_test.py": ("src/casting_llm_test.py",),
-    "src/voice_assets.py": ("src/voice_assets_test.py", "src/breeze_voices_test.py", "src/voice_clone_test.py", "src/tts_engine_test.py", "src/audio_synth_test.py", "src/hour_runner_test.py"),
-    "src/voice_assets_test.py": ("src/voice_assets_test.py",),
+    "src/voice_assets.py": ("src/voice_assets_test.py", "src/breeze_voices_test.py", "src/voice_clone_test.py", "src/tts_engine_test.py", "src/audio_synth_test.py", "src/hour_runner_test.py", "src/voice_pitch_test.py", "src/pipeline_test.py", "src/movie_resolution_test.py"),
+    # its prepared-project fixture is shared by the pipeline and movie suites
+    "src/voice_assets_test.py": ("src/voice_assets_test.py", "src/pipeline_test.py", "src/movie_resolution_test.py"),
     "src/voice_clone.py": ("src/voice_clone_test.py", "src/voice_assets_test.py"),
     "src/tts_engine.py": ("src/tts_engine_test.py", "src/voice_assets_test.py", "src/audio_synth_test.py", "src/hour_runner_test.py"),
     "src/state.py": ("src/state_test.py", "src/pipeline_test.py"),
@@ -367,8 +368,9 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/media_tools.py": ("src/media_tools_test.py", "src/audio_synth_test.py", "src/m4b_assemble_test.py", "src/audiobook_verify_test.py", "src/audiobook_request_test.py", "src/hour_continue_test.py", "src/movie_assemble_test.py", "src/m4b_music_test.py", "src/music_gen_test.py"),
     "src/media_tools_test.py": ("src/media_tools_test.py",),
     # measured reference-clip pitch vs cast profile, enforced by the Breeze voices step
-    "src/voice_pitch.py": ("src/voice_pitch_test.py", "src/breeze_voices_test.py", "src/hour_runner_test.py"),
-    "src/voice_pitch_test.py": ("src/voice_pitch_test.py",),
+    "src/voice_pitch.py": ("src/voice_pitch_test.py", "src/breeze_voices_test.py", "src/hour_runner_test.py", "src/voice_assets_test.py", "src/pipeline_test.py", "src/movie_resolution_test.py"),
+    # its voiced-clip writer backs the shared prepared-project fixture
+    "src/voice_pitch_test.py": ("src/voice_pitch_test.py", "src/voice_assets_test.py", "src/pipeline_test.py", "src/movie_resolution_test.py"),
 }
 
 

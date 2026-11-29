@@ -9,7 +9,7 @@ from src.breeze_voices import REFERENCE_TEXT, prepare_breeze_voices
 from src.cast_plan import SIDECAR_VOICES, plan_fingerprint, write_plan_sidecar
 from src.narrator_voice import DEEP_MALE, FEMALE, NEUTRAL
 from src.narrator_voice import description as narrator_description
-from src.voice_assets import remember_reference
+from src.voice_assets import remember_reference, require_materialized_voices
 from src.voice_pitch import (
     expected_bounds,
     median_f0,
@@ -145,3 +145,14 @@ def test_prepare_keeps_materialized_clip_that_fits_profile(tmp_path: Path) -> No
     before = (project / "breeze_voices.json").read_text()
     prepare_breeze_voices(project)
     assert (project / "breeze_voices.json").read_text() == before
+
+
+# ##################################################################
+# test resumed render refuses a wrong clip
+# a completed voices step is no excuse: every render re-checks each clip it
+# will clone before a single line is synthesized
+def test_materialized_voices_refuse_clip_that_contradicts_profile(tmp_path: Path) -> None:
+    project = planned_project(tmp_path / "book", 215.0)
+    with pytest.raises(ValueError, match="groghe contradicts its profile.*clone step"):
+        require_materialized_voices(project, "breeze")
+    require_materialized_voices(planned_project(tmp_path / "ok", 110.0), "breeze")

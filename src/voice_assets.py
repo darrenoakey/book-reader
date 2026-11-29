@@ -104,6 +104,25 @@ def require_materialized_voices(project: Path, engine: str, speakers: set[str] |
         if not wav.is_file() or wav.stat().st_size < 100:
             raise ValueError(f"missing {engine} reference for {character} in {project}")
         require_matching_reference(project, engine, character, voices[character]["description"])
+        if engine == "breeze":
+            require_profile_pitch(project, character, voices[character]["description"], plan)
+
+
+# ##################################################################
+# require profile pitch
+# A designed clip that speaks outside its profile clones every line wrong, even
+# on a resumed render whose voices step already completed. Refuse it with the
+# explicit recast route instead of synthesizing another line from it.
+def require_profile_pitch(project: Path, character: str, description: str, plan: dict | None) -> None:
+    from src.voice_pitch import pitch_violations, profile_for
+
+    _, problems = pitch_violations(project / "voices" / f"{character}.wav", profile_for(project, character, description, plan))
+    if problems:
+        raise ValueError(
+            f"breeze reference clip for {character} contradicts its profile: {'; '.join(problems)}. "
+            f"Archive voices/{character}.wav, its breeze_voices.json entry and the rendered audio, "
+            f"then run the clone step to redesign it."
+        )
 
 
 # ##################################################################

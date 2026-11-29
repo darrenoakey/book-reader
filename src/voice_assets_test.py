@@ -1,6 +1,5 @@
 import hashlib
 import json
-import wave
 from pathlib import Path
 
 import pytest
@@ -21,6 +20,7 @@ from src.voice_assets import (
 )
 from src.voice_clone import clone_voice
 from src.voice_description import _voices_fresh
+from src.voice_pitch_test import voiced_wav
 
 DESCRIPTION = "An adult American female voice in her thirties, warm and clear."
 
@@ -47,12 +47,9 @@ def project_at(path: Path) -> Path:
 # tests that assert completed generation is skipped, not service simulation.
 def prepared_project_at(path: Path) -> Path:
     project_at(path)
-    (path / "voices").mkdir()
-    with wave.open(str(path / "voices" / "a.wav"), "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(24000)
-        wav.writeframes(bytes(200))
+    # a real voiced clip in the adult female range, so the measured-pitch
+    # contract holds exactly as it does for a designed reference
+    voiced_wav(path / "voices" / "a.wav", 220.0, rate=24000)
     remember_reference(path, "breeze", "a", DESCRIPTION)
     require_audio_binding(path, path / "audio", "breeze")
     return path

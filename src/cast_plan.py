@@ -734,6 +734,7 @@ async def build_cast_plan(
     characters: dict | None = None,
     story_context: str = "",
     cache_root: Path | str | None = None,
+    request_timeout: float = 300.0,
 ) -> dict:
     """Load a fresh plan, or regenerate when the inputs fingerprint changed.
 
@@ -771,6 +772,7 @@ async def build_cast_plan(
         max_tokens=plan_max_tokens(len(characters)),
         root=cache_root,
         response_schema=CAST_PLAN_SCHEMA if cache_root is None else None,
+        timeout=request_timeout,
     )).strip()
     raw = parse_plan(raw_text)
     known = set(characters)

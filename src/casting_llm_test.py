@@ -1,5 +1,8 @@
+import ast
 import asyncio
+import inspect
 import json
+import textwrap
 from pathlib import Path
 
 from src import llm
@@ -47,3 +50,27 @@ def test_live_casting_uses_the_router_until_a_real_answer(monkeypatch) -> None:
     assert ask_cached("live voice description") == "real response"
     assert len(calls) == 1
     assert calls[0]["max_attempts"] is None
+
+
+def test_timeout_api_and_recording_identity() -> None:
+    assert inspect.signature(ask_cached).parameters["timeout"].default == 300.0
+    assert inspect.signature(ask_cached_async).parameters["timeout"].default == 300.0
+    normal = ask_cached(PROMPT, root=RECORDINGS, max_tokens=32)
+    assert ask_cached(PROMPT, root=RECORDINGS, max_tokens=32, timeout=1800) == normal
+    assert asyncio.run(ask_cached_async(PROMPT, root=RECORDINGS, max_tokens=32, timeout=1800)) == normal
+
+
+def test_timeout_is_forwarded_at_each_transport_boundary() -> None:
+    for function, target, expected in (
+        (ask_cached, "ask_sync", 2),
+        (ask_cached_async, "ask_cached", 1),
+    ):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == target)
+            or (isinstance(node.func, ast.Name) and node.func.id == target)
+        )]
+        assert len(calls) == expected
+        for call in calls:
+            assert any(kw.arg == "timeout" and isinstance(kw.value, ast.Name)
+                       and kw.value.id == "timeout" for kw in call.keywords)

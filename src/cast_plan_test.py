@@ -8,8 +8,11 @@ answers live; reruns replay the real recorded bytes with zero network. No
 hand-authored replies exist anywhere in this suite.
 """
 
+import ast
 import asyncio
+import inspect
 import json
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -207,7 +210,7 @@ def test_live_cast_plan_uses_native_json_schema(monkeypatch, tmp_path: Path) -> 
 # unknowns stay unknown; no demographic inferred from names
 def test_real_full_cast_plan(tmp_path: Path) -> None:
     project = _write_project(tmp_path, CHARACTERS)
-    plan = asyncio.run(build_cast_plan(project, CHARACTERS, story_context=PREMISE, cache_root=RECORDINGS))
+    plan = asyncio.run(build_cast_plan(project, CHARACTERS, story_context=PREMISE, cache_root=RECORDINGS, request_timeout=1800))
 
     persisted = load_plan(project)
     assert plan == persisted
@@ -378,3 +381,16 @@ def test_real_voices_not_reused_after_plan_change(tmp_path: Path) -> None:
     assert get_speaker_ids(project) == sorted(CHARACTERS)
     sidecar2 = json.loads((project / SIDECAR_VOICES).read_text(encoding="utf-8"))
     assert sidecar2["fingerprint"] != sidecar["fingerprint"]
+
+
+def test_cast_plan_timeout_default() -> None:
+    assert inspect.signature(build_cast_plan).parameters["request_timeout"].default == 300.0
+
+
+def test_cast_plan_forwards_timeout_to_main_request() -> None:
+    tree = ast.parse(textwrap.dedent(inspect.getsource(build_cast_plan)))
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "ask"]
+    assert len(calls) == 1
+    assert any(kw.arg == "timeout" and isinstance(kw.value, ast.Name)
+               and kw.value.id == "request_timeout" for kw in calls[0].keywords)

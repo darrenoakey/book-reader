@@ -83,11 +83,12 @@ def ask_cached(
     root: Path | str | None = None,
     max_attempts: int | None = None,
     response_schema: dict | None = None,
+    timeout: float = 300.0,
 ) -> str:
     if root is None:
         return llm.ask_sync(
             prompt, temperature=temperature, max_tokens=max_tokens, max_attempts=max_attempts,
-            response_schema=response_schema,
+            response_schema=response_schema, timeout=timeout,
         )
     path = Path(root) / f"{_key(prompt, temperature, max_tokens)}.json"
     entry = _read_entry(path)
@@ -101,6 +102,7 @@ def ask_cached(
         max_attempts=max_attempts,
         response_schema=response_schema,
         routing_events=routing_events,
+        timeout=timeout,
     )
     _write_entry(
         path,
@@ -126,6 +128,7 @@ async def ask_cached_async(
     root: Path | str | None = None,
     max_attempts: int | None = None,
     response_schema: dict | None = None,
+    timeout: float = 300.0,
 ) -> str:
     loop = asyncio.get_running_loop()
     async with llm._semaphore():
@@ -133,6 +136,6 @@ async def ask_cached_async(
             None,
             lambda: ask_cached(
                 prompt, temperature=temperature, max_tokens=max_tokens, root=root, max_attempts=max_attempts,
-                response_schema=response_schema,
+                response_schema=response_schema, timeout=timeout,
             ),
         )

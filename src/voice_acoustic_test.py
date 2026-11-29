@@ -52,7 +52,11 @@ def test_generate_descriptions_empty_cast() -> None:
 
 
 def test_musical_delivery_guard_and_spoken_mode():
-    from src.voice_acoustic import description_violations, musical_delivery_terms, self_description
+    from src.voice_acoustic import (
+        description_violations,
+        musical_delivery_terms,
+        self_description,
+    )
 
     menolly = (
         "Female, early teens, British Colonial accent. Light vocal size with a clear, strong, true tone. "

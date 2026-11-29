@@ -376,6 +376,32 @@ def _line_cache_valid(line_path: Path, display_text: str, synthesis_text: str, s
     )
 
 
+def write_line_wav(line_path: Path, frames: bytes, params, job: dict | None = None) -> None:
+    """Write one synthesized line wav atomically (temp + rename) and, for a
+    lexicon-bound job, immediately bind its provenance sidecar — the single
+    write boundary every TTS engine funnels through, so a completed line is
+    resumable the instant its bytes land, whatever happens to the rest of
+    the batch. A payload that is not a whole number of frames is a truncated
+    engine response: refuse it before any bytes or sidecar land."""
+    import wave as _wave
+
+    frame_bytes = params.sampwidth * params.nchannels
+    if not frames or len(frames) % frame_bytes:
+        raise ValueError(
+            f"truncated wav payload for {line_path.name}: {len(frames)} bytes is not a whole number of {frame_bytes}-byte frames"
+        )
+    line_path.parent.mkdir(parents=True, exist_ok=True)
+    partial = line_path.with_suffix(".wav.partial")
+    with _wave.open(str(partial), "wb") as w:
+        w.setnchannels(params.nchannels)
+        w.setsampwidth(params.sampwidth)
+        w.setframerate(params.framerate)
+        w.writeframes(frames)
+    partial.replace(line_path)
+    if job is not None and job.get("lexicon_digest"):
+        _write_line_sidecar(line_path, job["display_text"], job["text"], job["speaker"], job["lexicon_digest"])
+
+
 def _write_line_sidecar(line_path: Path, display_text: str, synthesis_text: str, speaker: str, lex_digest: str) -> None:
     sidecar = line_path.with_suffix(".json")
     partial = sidecar.with_suffix(".json.partial")
@@ -397,8 +423,9 @@ def _write_line_sidecar(line_path: Path, display_text: str, synthesis_text: str,
 
 # ##################################################################
 # synthesize all chapters
-# plan all jobs, group by speaker so each ref_wav is hot in the model the
-# whole time it is processing that speaker's lines, run in those batches,
+# plan all jobs, then hand them to the selected TTS engine — which binds each
+# finished wav's provenance sidecar the moment its bytes land, so an
+# interrupted run leaves completed lines as valid cache hits for resume —
 # then assemble each chapter wav in original order
 def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Path]:
     from src.voice_assets import require_audio_binding
@@ -440,17 +467,16 @@ def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Pat
         plans.append((script_path, chapter_wav, line_paths, line_meta))
         all_jobs.extend(jobs)
 
-    # Phase 2: hand every pending line job to the selected TTS engine.
+    # Phase 2: hand every pending line job to the selected TTS engine. Each
+    # lexicon-bound job carries its own provenance (display_text, text,
+    # speaker, lexicon_digest) and the engine binds its sidecar AT THE WRITE
+    # BOUNDARY, the moment its wav bytes land — so a batch failure or
+    # interruption after thousands of lines can never strand finished wavs
+    # unbound (resume would delete them as untrusted). No post-hoc rebinding
+    # happens here: a wav that reached disk without its sidecar is of unknown
+    # origin and is re-synthesized, never blessed after the fact.
     if all_jobs:
         tts_engine.synthesize_jobs(all_jobs, output_dir)
-        # Rebind each freshly synthesized lexicon line to its exact inputs, only
-        # after its wav actually exists (an interrupted run leaves no sidecar,
-        # so the next run re-synthesizes instead of trusting partial audio).
-        for job in all_jobs:
-            if job.get("lexicon_digest") and job["output_path"].is_file():
-                _write_line_sidecar(
-                    job["output_path"], job["display_text"], job["text"], job["speaker"], job["lexicon_digest"]
-                )
 
     # Phase 3: concatenate each chapter from its (now complete) line wavs and
     # write the per-line timing manifest the movie storyboard aligns to.

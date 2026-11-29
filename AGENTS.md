@@ -37,6 +37,10 @@ Diagnose with `greenline status` and `greenline doctor` (`--fix` to reconcile).
 - Historical frozen-cast QA must use the original byte-identical source prefix from the append ledger when the live source was extended. Verify its original SHA; never update the historical assertion to bless a different text.
 - Ruff is pinned in `requirements.txt`: minor-version differences changed `tomllib` import classification between worktree and gate. Qualify with the pinned version; never suppress lint or mix tool versions to claim green.
 
+## Interrupted audio resumes
+
+Bind each lexicon provenance sidecar at the atomic line-WAV write boundary, not after the entire book. Check the engine-declared frame count, not only PCM alignment. An unbound WAV is untrusted and must never be blessed after the fact. Close subprocess pipes in interruption tests after killing and waiting for the child.
+
 ## Audiobook re-render must run DETACHED and be slept on
 
 `./run audiobook <title> ...` starts a durable worker (pipeline_pid in `./run audiobook --status`)

@@ -56,9 +56,29 @@ def _submit(client: ArbiterClient, job_type: str, params: dict, why: str | None 
 
 
 # ##################################################################
+# write job wav
+# single write boundary for every synthesized line wav: require the exact frame
+# count declared by the engine before any bytes land, then write atomically and
+# bind a lexicon job's provenance sidecar immediately so a completed line is a
+# resumable cache hit instead of an unbound wav that resume deletes as untrusted.
+def _write_job_wav(job: dict, frames: bytes, params, expected_frames: int) -> None:
+    from src.audio_synth import write_line_wav
+
+    if isinstance(expected_frames, bool) or not isinstance(expected_frames, int) or expected_frames < 0:
+        raise ValueError(f"invalid expected frame count for {job['output_path'].name}: {expected_frames!r}")
+    expected_bytes = expected_frames * params.nchannels * params.sampwidth
+    if len(frames) != expected_bytes:
+        raise ValueError(
+            f"truncated wav payload for {job['output_path'].name}: {len(frames)} bytes, expected {expected_bytes} "
+            f"bytes for {expected_frames} frames"
+        )
+    write_line_wav(job["output_path"], frames, params, job)
+
+
+# ##################################################################
 # fetch
 # poll an existing job and write result; on failure resubmit and retry
-def _fetch(client: ArbiterClient, job_id: str, job_type: str, params: dict, output_path: Path) -> None:
+def _fetch(client: ArbiterClient, job_id: str, job_type: str, params: dict, output_path: Path, job: dict | None = None) -> None:
     """Wait for a job to finish. NEVER resubmit on a mere poll timeout — that
     just pushes the job to the back of the queue and makes things worse.
     Only resubmit if the job is genuinely terminated (failed or cancelled)."""
@@ -67,9 +87,29 @@ def _fetch(client: ArbiterClient, job_id: str, job_type: str, params: dict, outp
         try:
             # poll with effectively infinite timeout — keep waiting
             client.poll(current_jid, interval=2.0, timeout=31536000)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(client.get_result_bytes(current_jid))
-            if output_path.stat().st_size >= 100:
+            data = client.get_result_bytes(current_jid)
+            if len(data) >= 100:
+                if job is not None:
+                    # parse to wave params so the atomic writer + sidecar
+                    # binding at the write boundary applies to this line too
+                    import io
+                    import wave
+
+                    with wave.open(io.BytesIO(data)) as w:
+
+                        class _P:
+                            sampwidth = w.getsampwidth()
+                            nchannels = w.getnchannels()
+                            framerate = w.getframerate()
+
+                        expected_frames = w.getnframes()
+                        frames = w.readframes(expected_frames)
+                    _write_job_wav({**job, "output_path": output_path}, frames, _P, expected_frames)
+                else:
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    partial = output_path.with_suffix(output_path.suffix + ".partial")
+                    partial.write_bytes(data)
+                    partial.replace(output_path)
                 return
             log.warning("fetch %s for %s returned empty — resubmitting", job_type, output_path.name)
             current_jid = _submit(client, job_type, params)
@@ -163,7 +203,7 @@ def tts_clone_many(
             "force": True,
         }
         jid = _submit(client, "tts-clone", params, why=f"narrate {j['output_path'].name}")
-        _fetch(client, jid, "tts-clone", params, j["output_path"])
+        _fetch(client, jid, "tts-clone", params, j["output_path"], job=j)
 
     print(f"  {len(todo)} jobs, window={IN_FLIGHT_WINDOW}")
     done_count = 0
@@ -260,8 +300,10 @@ def tts_kokoro_many(jobs: list[dict]) -> list[Path]:
 
                 gap = int(meta.get("gap_samples", 0))
                 off = 0
+                fb = _P.sampwidth * _P.nchannels
                 for j, n in zip(batch, item_samples):
-                    _write_wav_slice(_P, frames, off, n, j["output_path"])
+                    seg = frames[off * fb : (off + n) * fb]
+                    _write_job_wav(j, seg, _P, n)
                     off += n + gap
                 return len(batch)
             except ArbiterError as e:
@@ -426,8 +468,10 @@ def tts_breeze_many(jobs: list[dict], output_dir: Path) -> list[Path]:
 
                 gap = int(meta.get("gap_samples", 0))
                 off = 0
+                fb = _P.sampwidth * _P.nchannels
                 for j, n in zip(batch, item_samples):
-                    _write_wav_slice(_P, frames, off, n, j["output_path"])
+                    seg = frames[off * fb : (off + n) * fb]
+                    _write_job_wav(j, seg, _P, n)
                     off += n + gap
                 return len(batch)
             except ArbiterError as e:

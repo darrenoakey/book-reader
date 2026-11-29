@@ -361,3 +361,81 @@ def test_digest_matches_manual_sha256(tmp_path: Path) -> None:
     expected.update(b"\0")
     expected.update(path.read_bytes())
     assert lexicon_digest(project) == expected.hexdigest()
+
+
+# ##################################################################
+# interruption-safe sidecar binding
+# The bug this guards: sidecars were written only after ALL jobs succeeded, so
+# one failed batch stranded thousands of valid wavs unbound and resume deleted
+# them. Now the engine binds each line's sidecar at its own write boundary;
+# these tests drive the real plan -> engine-write -> interrupted-resume path.
+class _Pcm:
+    sampwidth = 2
+    nchannels = 1
+    framerate = 24000
+
+
+def _synthesize_line(line_path: Path, job: dict) -> None:
+    """What every engine write boundary does for a completed line."""
+    from src.audio_synth import write_line_wav
+
+    write_line_wav(line_path, b"\x00\x00" * 2000, _Pcm, job)
+
+
+def test_interrupted_batch_keeps_completed_lines_as_cache_hits(tmp_path: Path) -> None:
+    # three-line chapter; 'engine' completes lines 0 and 1 (wav + sidecar at
+    # the write boundary) then the batch dies before line 2.
+    line = "Menolly sang a ballad for the weyr."
+    project, script = _project_with_script(
+        tmp_path, {"Menolly": "MEH-nol-lee"}, "\n".join([line] * 3) + "\n"
+    )
+    script.write_text(
+        "".join(json.dumps({"narrator": line}) + "\n" for _ in range(3)), encoding="utf-8"
+    )
+    audio_dir = project / "audio"
+    _, line_paths, jobs, _ = plan_chapter(script, audio_dir, project / "voices", {"narrator"})
+    assert len(jobs) == 3
+    for path, job in zip(line_paths[:2], jobs[:2]):
+        _synthesize_line(path, job)
+    # batch dies here; resume re-plans
+    _, _, jobs2, _ = plan_chapter(script, audio_dir, project / "voices", {"narrator"})
+    assert len(jobs2) == 1  # only the never-written line is re-planned
+    assert jobs2[0]["output_path"] == line_paths[2]
+    assert line_paths[0].exists() and line_paths[1].exists()  # valid audio NOT deleted
+
+
+def test_orphaned_wav_without_sidecar_is_never_blessed(tmp_path: Path) -> None:
+    # a wav orphaned by a hard kill between wav write and sidecar write is
+    # untrusted: resume deletes and re-synthesizes it rather than blessing it.
+    line = "Menolly sang a ballad for the weyr."
+    project, script = _project_with_script(tmp_path, {"Menolly": "MEH-nol-lee"}, line)
+    audio_dir = project / "audio"
+    _, line_paths, jobs, _ = plan_chapter(script, audio_dir, project / "voices", {"narrator"})
+    make_tone_wav(line_paths[0])  # bytes landed, sidecar never did
+    assert jobs[0]["lexicon_digest"]
+    _, _, jobs2, _ = plan_chapter(script, audio_dir, project / "voices", {"narrator"})
+    assert len(jobs2) == 1
+    assert not line_paths[0].exists()
+
+
+def test_write_boundary_sidecar_binds_exact_inputs(tmp_path: Path) -> None:
+    # the sidecar written at the write boundary carries the exact original
+    # text, respelled synthesis text, speaker and lexicon digest — the same
+    # record an uninterrupted full run would have written.
+    line = "Menolly sang a ballad for the weyr."
+    project, script = _project_with_script(tmp_path, {"Menolly": "MEH-nol-lee"}, line)
+    audio_dir = project / "audio"
+    _, line_paths, jobs, _ = plan_chapter(script, audio_dir, project / "voices", {"narrator"})
+    _synthesize_line(line_paths[0], jobs[0])
+    bound = json.loads(line_paths[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert bound == {
+        "display_text": line,
+        "synthesis_text": "MEH-nol-lee sang a ballad for the weyr.",
+        "speaker": "narrator",
+        "lexicon_digest": lexicon_digest(project),
+    }
+    # lexicon edit still invalidates the line bound at the write boundary
+    write_lexicon(project, {"Menolly": "meh-NOL-lee"})
+    _, _, jobs2, _ = plan_chapter(script, audio_dir, project / "voices", {"narrator"})
+    assert len(jobs2) == 1
+    assert not line_paths[0].exists()

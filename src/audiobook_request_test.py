@@ -3,6 +3,7 @@ an isolated config/delivery root, and the real (read-only) Apple Books library."
 
 import json
 import subprocess
+import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -450,3 +451,209 @@ def test_verify_assembled_accepts_the_producers_own_m4b() -> None:
         # the manifest's own identity must never override the requested work
         with pytest.raises(ValueError, match="differs from the requested work"):
             req.verify_assembled(project, "Dragonsinger", "Anne McCaffrey")
+
+
+def revision_delivered_fixture(tmp_path, title="Dragonsong"):
+    """Create a real EPUB and request record, without starting a worker."""
+    config = make_config(tmp_path)
+    source = tmp_path / "library" / f"Anne McCaffrey - {title}.epub"
+    make_epub(source, title, "McCaffrey Anne")
+    result = req.request(title, "Anne McCaffrey", start=False, config_path=config)
+    assert result["status"] == "accepted"
+    settings = req.settings(config)
+    job = req.load_job(settings, result["job"]["job_id"])
+    project, publication = Path(job["project"]), Path(job["publication"])
+    project.mkdir(parents=True)
+    publication.mkdir(parents=True)
+    (project / "characters.json").write_text('{"Menolly": "original"}\n')
+    (publication / "original-notes.txt").write_bytes(b"original publication notes")
+    job = req.save_job(settings, job, state="delivered")
+    return config, settings, job
+
+
+def revision_snapshot(path):
+    return {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+
+def test_revision_is_idempotent_and_preserves_original(tmp_path):
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    original_record = req.job_path(settings, original["job_id"]).read_bytes()
+    project = Path(original["project"])
+    publication = Path(original["publication"])
+    project_before, publication_before = revision_snapshot(project), revision_snapshot(publication)
+    source_before = Path(original["source"]).read_bytes()
+    first = req.request_revision(original["job_id"], "corrected-cast", start=False, config_path=config)
+    revision = first["job"]
+    assert revision["job_id"] != original["job_id"]
+    assert revision["revision_of"] == original["job_id"]
+    assert revision["source_sha256"] == original["source_sha256"]
+    assert revision["state"] == "queued"
+    assert Path(revision["project"]).resolve() != project.resolve()
+    assert Path(revision["publication"]).resolve() != publication.resolve()
+    second = req.request_revision(original["job_id"], "corrected-cast", start=False, config_path=config)
+    assert second["job"]["job_id"] == revision["job_id"]
+    assert len([job for job in req.all_jobs(settings) if job.get("revision_of") == original["job_id"]]) == 1
+    assert req.job_path(settings, original["job_id"]).read_bytes() == original_record
+    assert revision_snapshot(project) == project_before
+    assert revision_snapshot(publication) == publication_before
+    assert Path(original["source"]).read_bytes() == source_before
+
+
+def test_revision_rejects_changed_and_missing_source(tmp_path):
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    source = Path(original["source"])
+    source.write_bytes(source.read_bytes() + b"changed")
+    with pytest.raises((ValueError, OSError)):
+        req.request_revision(original["job_id"], "cast", start=False, config_path=config)
+    assert len(req.all_jobs(settings)) == 1
+    source.unlink()
+    with pytest.raises((ValueError, OSError)):
+        req.request_revision(original["job_id"], "cast", start=False, config_path=config)
+    assert len(req.all_jobs(settings)) == 1
+
+
+def test_revision_rejects_missing_or_mismatched_original_identity(tmp_path):
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    path = req.job_path(settings, original["job_id"])
+    path.write_text(json.dumps({**original, "job_id": "work-" + "f" * 16}))
+    with pytest.raises(ValueError, match="identity"):
+        req.request_revision(original["job_id"], "cast", start=False, config_path=config)
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        req.request_revision(original["job_id"], "cast", start=False, config_path=config)
+    assert not req.all_jobs(settings)
+
+
+def test_revision_conflicting_options_and_distinct_keys(tmp_path):
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    options = {"deliver": False, "narrator_voice": "deep male", "series_required_characters": ["Menolly"]}
+    first = req.request_revision(original["job_id"], "cast", start=False, config_path=config, **options)["job"]
+    record = req.job_path(settings, first["job_id"]).read_bytes()
+    for changed in ({"deliver": True}, {"narrator_voice": "female"}, {"series_required_characters": ["Brekke"]}):
+        with pytest.raises(ValueError, match="conflict"):
+            req.request_revision(original["job_id"], "cast", start=False, config_path=config, **{**options, **changed})
+        assert req.job_path(settings, first["job_id"]).read_bytes() == record
+    other = req.request_revision(original["job_id"], "another-cast", start=False, config_path=config)["job"]
+    assert other["job_id"] != first["job_id"]
+    assert other["project"] != first["project"]
+    assert other["publication"] != first["publication"]
+
+
+def test_revision_parent_requires_delivery_and_rejects_cycles(tmp_path):
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    parent = req.save_job(settings, {**original, "job_id": "work-" + "1" * 16, "title": "Parent"}, state="queued")
+    with pytest.raises(ValueError, match="parent.*delivered"):
+        req.request_revision(original["job_id"], "cast", after_job_id=parent["job_id"], start=False, config_path=config)
+    parent = req.save_job(settings, parent, state="delivered", series_parent_job=parent["job_id"])
+    with pytest.raises(ValueError, match="cycle"):
+        req.request_revision(original["job_id"], "cast", after_job_id=parent["job_id"], start=False, config_path=config)
+    parent = req.save_job(settings, parent, series_parent_job=None)
+    revision = req.request_revision(original["job_id"], "cast", after_job_id=parent["job_id"], start=False, config_path=config)["job"]
+    assert revision["series_parent_job"] == parent["job_id"]
+    with pytest.raises(ValueError, match="conflict"):
+        req.request_revision(original["job_id"], "cast", start=False, config_path=config)
+
+
+def test_revision_refuses_existing_unowned_paths(tmp_path):
+    import hashlib
+
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    key = "cast"
+    digest = hashlib.sha256(json.dumps([original["job_id"], key], ensure_ascii=False).encode()).hexdigest()[:16]
+    revision_id = "work-" + digest
+    project = settings["productions_root"] / f"revision-{revision_id}"
+    publication = settings["delivery_root"] / f"{req.publication_name(original['title'], original['author'])} - {revision_id}"
+    for path in (project, publication):
+        path.mkdir()
+        sentinel = path / "keep"
+        sentinel.write_bytes(b"do not overwrite")
+        with pytest.raises(ValueError, match="path"):
+            req.request_revision(original["job_id"], key, start=False, config_path=config)
+        assert sentinel.read_bytes() == b"do not overwrite"
+        assert len(req.all_jobs(settings)) == 1
+        sentinel.unlink()
+        path.rmdir()
+
+
+def test_revision_retry_revalidates_source_even_if_stat_is_unchanged(tmp_path):
+    import os
+
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    revision = req.request_revision(original["job_id"], "cast", start=False, config_path=config)["job"]
+    record = req.job_path(settings, revision["job_id"]).read_bytes()
+    source = Path(original["source"])
+    before = source.stat()
+    data = source.read_bytes()
+    source.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert req.source_identity(source) == original["source_stat"]
+    with pytest.raises(ValueError, match="source"):
+        req.request_revision(original["job_id"], "cast", start=False, config_path=config)
+    assert req.job_path(settings, revision["job_id"]).read_bytes() == record
+
+
+def test_revision_rejects_missing_original_identity_fields(tmp_path):
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    for field in ("title", "author", "source", "source_sha256", "project", "publication"):
+        req.save_job(settings, {**original, field: ""})
+        with pytest.raises(ValueError, match="identity"):
+            req.request_revision(original["job_id"], "cast", start=False, config_path=config)
+        assert len(req.all_jobs(settings)) == 1
+
+
+def test_revision_rejects_corrupt_ancestor_identity(tmp_path):
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    ancestor_id, parent_id = "work-" + "2" * 16, "work-" + "1" * 16
+    req.write_json(req.job_path(settings, ancestor_id), {**original, "job_id": parent_id})
+    req.save_job(settings, {**original, "job_id": parent_id, "series_parent_job": ancestor_id})
+    with pytest.raises(ValueError, match="identity"):
+        req.request_revision(original["job_id"], "cast", after_job_id=parent_id, start=False, config_path=config)
+
+
+def test_revision_native_cli_and_original_title_lookup(tmp_path):
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-m", "src.audiobook_request", "revision", original["job_id"],
+         "--revision-key", "cli-cast", "--no-start", "--no-deliver", "--config", str(config)],
+        cwd=req.ROOT, capture_output=True, text=True, check=True, timeout=20,
+    )
+    revision = json.loads(result.stdout)["job"]
+    assert revision["revision_of"] == original["job_id"]
+    assert revision["deliver"] is False
+    assert not revision.get("worker_pid")
+    assert req.load_job(settings, revision["job_id"])["state"] == "queued"
+    lookup = req.request("Dragonsong", "Anne McCaffrey", start=False, config_path=config)
+    assert lookup["job"]["job_id"] == original["job_id"]
+
+
+def test_revision_inherits_required_cast_unless_explicitly_overridden(tmp_path):
+    config, settings, original = revision_delivered_fixture(tmp_path)
+    original = req.save_job(settings, original, series_required_characters=["Menolly"])
+    inherited = req.request_revision(original["job_id"], "inherited", start=False, config_path=config)["job"]
+    assert inherited["series_required_characters"] == ["Menolly"]
+    repeated = req.request_revision(original["job_id"], "inherited", start=False, config_path=config)["job"]
+    assert repeated["job_id"] == inherited["job_id"]
+    empty = req.request_revision(
+        original["job_id"], "empty", series_required_characters=[], start=False, config_path=config,
+    )["job"]
+    assert empty["series_required_characters"] == []
+    with pytest.raises(ValueError, match="conflict"):
+        req.request_revision(original["job_id"], "inherited", series_required_characters=[], start=False, config_path=config)
+
+
+@pytest.mark.parametrize(
+    ("state", "deliver", "alive", "needed"),
+    [
+        ("queued", True, False, True),
+        ("producing", True, False, True),
+        ("failed", True, False, True),
+        ("published", True, False, True),
+        ("published", False, False, False),
+        ("delivered", True, False, False),
+        ("queued", True, True, False),
+        ("producing", True, True, False),
+    ],
+)
+def test_worker_resume_eligibility(state, deliver, alive, needed):
+    job = {"state": state, "deliver": deliver, "worker_pid": 123, "worker_start_claimed": True}
+    assert req.worker_needed(job, alive=alive) is needed

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -205,6 +206,11 @@ def worker_alive(job: dict) -> bool:
     return live_pid(pid, f"src.audiobook_request work {job['job_id']}")
 
 
+def worker_needed(job: dict, *, alive: bool) -> bool:
+    done = job["state"] == "delivered" or (job["state"] == "published" and not job.get("deliver", True))
+    return not done and not alive
+
+
 def live_pid(pid: int | str, command: str | None = None) -> bool:
     try:
         pid = int(pid)
@@ -349,8 +355,104 @@ def request(
                     "requested": now(),
                 },
             )
-        done = job["state"] == "delivered" or (job["state"] == "published" and not job.get("deliver", True))
-        if start and not done and not worker_alive(job):
+        if start and worker_needed(job, alive=worker_alive(job)):
+            job = spawn_worker(config, job, config_path)
+    return {"status": "accepted", "job": job_status(job)}
+
+
+def request_revision(
+    original_job_id: str,
+    revision_key: str,
+    *,
+    after_job_id: str | None = None,
+    narrator_voice: str = "deep male",
+    deliver: bool = True,
+    start: bool = True,
+    config_path: Path = CONFIG_PATH,
+    series_required_characters: list[str] | None = None,
+) -> dict:
+    """Create a separately named, immutable revision of a delivered work."""
+    config = settings(config_path)
+    job_path(config, original_job_id)  # validate before hashing
+    if not isinstance(revision_key, str) or not revision_key.strip():
+        raise ValueError("revision key must be nonempty")
+    digest = hashlib.sha256(json.dumps([original_job_id, revision_key], ensure_ascii=False).encode()).hexdigest()[:16]
+    work_id = f"work-{digest}"
+    if work_id == original_job_id:
+        raise ValueError("revision identity collides with original")
+    voice = narrator_voice_choice(narrator_voice)
+    if voice is None:
+        raise ValueError("revision narrator voice is required")
+    with job_lock(config, work_id):
+        original = load_job(config, original_job_id)
+        if (
+            original.get("state") not in ("delivered", "published")
+            or worker_alive(original)
+            or (original.get("worker_pid") and original.get("worker_host") != os.uname().nodename)
+        ):
+            raise ValueError("original job must be idle and delivered or published")
+        for field in ("title", "author", "source", "source_sha256", "project", "publication"):
+            if not isinstance(original.get(field), str) or not original[field].strip():
+                raise ValueError(f"original job missing identity field {field}")
+        if not re.fullmatch(r"[0-9a-f]{64}", original["source_sha256"]):
+            raise ValueError("original source identity is invalid")
+        source = Path(original["source"])
+        if not source.is_file() or sha256_file(source) != original["source_sha256"]:
+            raise ValueError("original source is missing or does not match its identity")
+        if pipeline_pid(Path(original["project"])) is not None:
+            raise ValueError("original production is not idle")
+        seen = {work_id}
+        parent_id = after_job_id
+        while parent_id is not None:
+            if parent_id in seen:
+                raise ValueError("series parent ancestry cycle")
+            seen.add(parent_id)
+            parent = load_job(config, parent_id)
+            if parent_id == after_job_id and parent.get("state") != "delivered":
+                raise ValueError("series parent must be delivered")
+            parent_id = parent.get("series_parent_job")
+        project = config["productions_root"] / f"revision-{work_id}"
+        publication = config["delivery_root"] / f"{publication_name(original['title'], original['author'])} - {work_id}"
+        # Resolving catches symlink escapes and aliases before any worker can write.
+        for target, root in ((project, config["productions_root"]), (publication, config["delivery_root"])):
+            if not target.resolve().is_relative_to(root.resolve()) or target.resolve() == root.resolve():
+                raise ValueError("unsafe revision path")
+        protected = [Path(original["project"]), Path(original["publication"]), source]
+        for target in (project.resolve(), publication.resolve()):
+            for path in protected:
+                resolved = path.resolve()
+                if target == resolved or target.is_relative_to(resolved) or resolved.is_relative_to(target):
+                    raise ValueError("revision path overlaps original assets")
+        contract = {
+            "job_id": work_id, "revision_of": original_job_id, "revision_key": revision_key,
+            "title": original["title"], "author": original["author"], "source": str(source),
+            "source_sha256": original["source_sha256"], "series_parent_job": after_job_id,
+            "series": original.get("series"),
+            "series_required_characters": list(
+                original.get("series_required_characters") or []
+                if series_required_characters is None else series_required_characters
+            ),
+            "deliver": deliver, "narrator_voice": voice,
+            "project": str(project), "publication": str(publication),
+        }
+        path = job_path(config, work_id)
+        if path.exists():
+            job = load_job(config, work_id)
+            if any(key not in job or job[key] != value for key, value in contract.items()):
+                raise ValueError("existing revision conflicts with requested contract")
+        else:
+            if project.exists() or publication.exists():
+                raise ValueError("revision paths already exist without a matching job")
+            for other in all_jobs(config):
+                for field in ("project", "publication", "source"):
+                    if not other.get(field):
+                        continue
+                    existing = Path(other[field]).resolve()
+                    for target in (project.resolve(), publication.resolve()):
+                        if target == existing or target.is_relative_to(existing) or existing.is_relative_to(target):
+                            raise ValueError("revision path overlaps another job's assets")
+            job = save_job(config, {**contract, "source_stat": source_identity(source), "state": "queued", "requested": now()})
+        if start and worker_needed(job, alive=worker_alive(job)):
             job = spawn_worker(config, job, config_path)
     return {"status": "accepted", "job": job_status(job)}
 
@@ -363,7 +465,7 @@ def source_identity(path: Path) -> list[int]:
 def exact_job(config: dict[str, Path], title: str, author: str | None) -> dict | None:
     matches = [
         job for job in all_jobs(config)
-        if title_key(job["title"]) == title_key(title)
+        if not job.get("revision_of") and title_key(job["title"]) == title_key(title)
         and (author is None or author_key(job["author"]) == author_key(author))
     ]
     return matches[0] if len(matches) == 1 and author is not None else None
@@ -738,6 +840,15 @@ def main(argv: list[str]) -> int:
         default=None,
         help="character display name the series contract requires in every volume (repeatable)",
     )
+    p_revision = sub.add_parser("revision", help="create a separate revision of a delivered job")
+    p_revision.add_argument("original_job_id")
+    p_revision.add_argument("--revision-key", required=True)
+    p_revision.add_argument("--after-job")
+    p_revision.add_argument("--narrator-voice", default="deep male")
+    p_revision.add_argument("--no-deliver", action="store_true")
+    p_revision.add_argument("--no-start", action="store_true")
+    p_revision.add_argument("--series-required", action="append", default=None)
+    p_revision.add_argument("--config", type=Path, default=CONFIG_PATH)
     p_status = sub.add_parser("status", help="show one job or all jobs")
     p_status.add_argument("job_id", nargs="?")
     p_work = sub.add_parser("work", help="(internal) run one job's detached worker")
@@ -757,6 +868,15 @@ def main(argv: list[str]) -> int:
         )
         print(json.dumps(result, indent=2))
         return 0 if result["status"] == "accepted" else 2
+    if args.command == "revision":
+        result = request_revision(
+            args.original_job_id, args.revision_key, after_job_id=args.after_job,
+            narrator_voice=args.narrator_voice, deliver=not args.no_deliver,
+            start=not args.no_start, config_path=args.config,
+            series_required_characters=args.series_required,
+        )
+        print(json.dumps(result, indent=2))
+        return 0
     if args.command == "status":
         print(json.dumps(status(args.job_id), indent=2))
         return 0
@@ -771,5 +891,5 @@ if __name__ == "__main__":
 
 __all__ = [
     "bind_request", "books_window_open", "display_author", "existing_receipt", "probe_m4b", "publication_name",
-    "publish", "request", "settings", "status", "work",
+    "publish", "request", "request_revision", "settings", "status", "work",
 ]

@@ -124,19 +124,49 @@ def musical_delivery_terms(text: str) -> list[str]:
     return list(dict.fromkeys(terms))
 
 
-# Deterministic last-resort sanitizer: drop any clause that carries a sung-delivery term so a
-# description always reduces to plain spoken qualities. Used after the one bounded model repair so
-# the pipeline never fails closed just because the model re-emitted a sung word. Keeps every clause
-# that has no sung term (gender, age, accent, pitch, pace, warmth, etc.) verbatim.
-def strip_musical_delivery(description: str) -> str:
+# Deterministic clause filter: drop every clause for which `flagged` returns terms, keeping all
+# other clauses (gender, age, accent, pitch, pace, warmth, etc.) verbatim.
+def strip_clauses(description: str, flagged) -> str:
     kept: list[str] = []
     for sentence in re.split(r"(?<=[.!?])\s+", description.strip()):
         clauses = re.split(r"\s*,\s*|\s*;\s*|\s+and\s+|\s+with\s+", sentence, flags=re.IGNORECASE)
-        survivors = [c.strip(" ,;:-") for c in clauses if c.strip(" ,;:-") and not musical_delivery_terms(c)]
+        if not any(flagged(clause) for clause in clauses):
+            # an untouched sentence keeps its exact wording
+            if sentence.strip():
+                kept.append(sentence.strip())
+            continue
+        survivors = [c.strip(" ,;:-") for c in clauses if c.strip(" ,;:-") and not flagged(c)]
         rebuilt = ", ".join(survivors).strip(" ,;:-")
         if rebuilt:
             kept.append(rebuilt if rebuilt[-1] in ".!?" else rebuilt + ".")
     return " ".join(kept)
+
+
+# Deterministic last-resort sanitizer: drop any clause that carries a sung-delivery term so a
+# description always reduces to plain spoken qualities. Used after the one bounded model repair so
+# the pipeline never fails closed just because the model re-emitted a sung word.
+def strip_musical_delivery(description: str) -> str:
+    return strip_clauses(description, musical_delivery_terms)
+
+
+# Loud, projected or performed delivery. Measured on real Breeze voice designs, these words push
+# a described deep male voice well above its speaking range (a "booming" rich male at 200-260 Hz);
+# removing just their clauses brings designs back into range while keeping every other quality.
+_LOUD_DELIVERY = re.compile(
+    r"\b(?:loud\w*|boom\w*|theatric\w*|exaggerat\w*|project(?:s|ing|ion)?|bellow\w*|shout\w*|"
+    r"dominat\w*|bombast\w*|bluster\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def loud_delivery_terms(text: str) -> list[str]:
+    return list(dict.fromkeys(match.group().lower() for match in _LOUD_DELIVERY.finditer(text)))
+
+
+# The voice-design instruction for a clip rejected for pitch: the same description without the
+# loud-delivery clauses. It is only a design instruction; the stored description is unchanged.
+def strip_loud_delivery(description: str) -> str:
+    return strip_clauses(description, loud_delivery_terms)
 
 
 _DECADES = {"twenties": 20, "thirties": 30, "forties": 40, "fifties": 50, "sixties": 60, "seventies": 70, "eighties": 80, "nineties": 90}

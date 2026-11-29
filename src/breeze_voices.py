@@ -28,8 +28,35 @@ REFERENCE_TEXT = "Listen to me. I have waited my whole life for this moment, and
 
 # Fresh designs per character before a clip that keeps contradicting its
 # profile's measured pitch fails the voices step instead of being used.
-MAX_DESIGN_ATTEMPTS = 4
+MAX_DESIGN_ATTEMPTS = 6
+# Attempts made with the exact description before falling back to the same
+# description without its loud-delivery clauses (see design_instructions).
+VERBATIM_DESIGN_ATTEMPTS = 2
 SEED_STRIDE = 7919
+
+
+# ##################################################################
+# design instructions
+# the instruction for each design attempt. Measured on real Breeze designs, a
+# rich adult male described as "booming, theatrical" spoke at 200-260 Hz on
+# every seed, and even a calm "rich, warm" description reached 178-201 Hz.
+# Dropping loud-delivery clauses and stating a low chest register brought the
+# same characters to 115-142 Hz. So once the verbatim attempts are rejected, a
+# pitch-ceilinged (adult male) profile is redesigned from that calmed, low-cued
+# instruction. Other profiles keep their exact description on every attempt.
+LOW_REGISTER_CUE = "Speaking voice low-pitched, in the chest register."
+
+
+def design_instructions(description: str, profile: dict | None) -> list[str]:
+    from src.voice_acoustic import strip_loud_delivery
+    from src.voice_pitch import expected_bounds
+
+    bounds = expected_bounds(profile)
+    if bounds is None or bounds[1] is None:
+        return [description] * MAX_DESIGN_ATTEMPTS
+    calmed = (strip_loud_delivery(description) or description).strip()
+    fallback = f"{calmed} {LOW_REGISTER_CUE}"
+    return [description] * VERBATIM_DESIGN_ATTEMPTS + [fallback] * (MAX_DESIGN_ATTEMPTS - VERBATIM_DESIGN_ATTEMPTS)
 
 
 # ##################################################################
@@ -52,16 +79,17 @@ def design_seed(base_seed: int, attempt: int) -> int:
 # design until the measured pitch fits the profile; never keep a failing clip
 def _design_checked(
     output_dir: Path, char_id: str, description: str, profile: dict | None, ref_wav: Path, seed: int
-) -> float | None:
+) -> tuple[float | None, str]:
+    """Returns (measured median f0, the instruction that produced the accepted clip)."""
     from src.arbiter_tts import tts_breeze_design_to_file
     from src.voice_pitch import pitch_violations
 
     rejected = []
-    for attempt in range(MAX_DESIGN_ATTEMPTS):
-        candidate = design_attempt_path(output_dir, char_id, description, design_seed(seed, attempt))
+    for attempt, instruction in enumerate(design_instructions(description, profile)):
+        candidate = design_attempt_path(output_dir, char_id, instruction, design_seed(seed, attempt))
         candidate.parent.mkdir(parents=True, exist_ok=True)
         tts_breeze_design_to_file(
-            description=description,
+            description=instruction,
             text=REFERENCE_TEXT,
             output_path=candidate,
             seed=design_seed(seed, attempt),
@@ -70,9 +98,10 @@ def _design_checked(
         if not problems:
             ref_wav.parent.mkdir(parents=True, exist_ok=True)
             candidate.replace(ref_wav)
-            return measured
-        rejected.append(f"attempt {attempt + 1}: {'; '.join(problems)}")
-        print(f"    {char_id}: rejected designed clip ({'; '.join(problems)})")
+            return measured, instruction
+        variant = "" if instruction == description else " (calm low-register fallback)"
+        rejected.append(f"attempt {attempt + 1}{variant}: {'; '.join(problems)}")
+        print(f"    {char_id}: rejected designed clip{variant} ({'; '.join(problems)})")
     ref_wav.unlink(missing_ok=True)
     raise ValueError(
         f"breeze voice design for {char_id} never matched its profile after {MAX_DESIGN_ATTEMPTS} attempts: "
@@ -141,11 +170,14 @@ def prepare_breeze_voices(output_dir: Path, only: set[str] | None = None) -> Pat
             print(f"    {char_id}: series clip rejected ({'; '.join(problems)}); designing fresh")
             ref_wav.unlink(missing_ok=True)
         print(f"  breeze voice {index + 1}/{len(descriptions)}: {char_id}")
-        measured = _design_checked(output_dir, char_id, description, profile, ref_wav, 1000 + index)
+        measured, instruction = _design_checked(output_dir, char_id, description, profile, ref_wav, 1000 + index)
         manifest[char_id] = {
             "ref_wav": str(ref_wav.relative_to(output_dir)),
             "ref_text": REFERENCE_TEXT,
+            # the casting contract stays the full description; a fallback
+            # instruction is recorded as provenance of the accepted clip
             "description": description,
+            **({"design_instruction": instruction} if instruction != description else {}),
             **({"median_f0_hz": round(measured, 1)} if measured else {}),
         }
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")

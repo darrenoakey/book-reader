@@ -21,6 +21,10 @@ from src.voice_pitch import (
 RICH_MALE = {"gender": "male", "age_band": "middle_aged", "vocal_size": "rich"}
 ADULT_FEMALE = {"gender": "female", "age_band": "adult", "vocal_size": "medium"}
 MALE_DESCRIPTION = "Male, middle-aged, British English accent, a rich low baritone with a warm chest tone."
+LOUD_DESCRIPTION = (
+    "Male, middle-aged, British English accent, a rich low baritone with a heavy timbre. "
+    "Loud, booming delivery that dominates the room. Gruff yet hearty."
+)
 
 
 # ##################################################################
@@ -117,17 +121,17 @@ def test_narrator_profile_follows_configured_template_only(tmp_path: Path) -> No
 # ##################################################################
 # planned project
 # a typed casting plan with one adult rich male and his materialized clip
-def planned_project(path: Path, clip_f0: float) -> Path:
+def planned_project(path: Path, clip_f0: float, description: str = MALE_DESCRIPTION) -> Path:
     characters = {"groghe": {"name": "Groghe", "bio": "A heavy-set Lord Holder."}}
     profile = {**RICH_MALE, "accent": "British English", "approx_age": "50", "distinct_from": [], "evidence": []}
     plan = {"fingerprint": plan_fingerprint(characters, {}), "characters": {"groghe": profile}, "cohorts": []}
     path.mkdir(parents=True, exist_ok=True)
     (path / "characters.json").write_text(json.dumps(characters))
     (path / "cast_plan.json").write_text(json.dumps(plan))
-    (path / "voices.json").write_text(json.dumps({"groghe": {"description": MALE_DESCRIPTION}}))
+    (path / "voices.json").write_text(json.dumps({"groghe": {"description": description}}))
     write_plan_sidecar(path, plan["fingerprint"], SIDECAR_VOICES)
     voiced_wav(path / "voices" / "groghe.wav", clip_f0)
-    remember_reference(path, "breeze", "groghe", MALE_DESCRIPTION)
+    remember_reference(path, "breeze", "groghe", description)
     manifest = json.loads((path / "breeze_voices.json").read_text())
     manifest["groghe"]["ref_text"] = REFERENCE_TEXT
     (path / "breeze_voices.json").write_text(json.dumps(manifest))
@@ -163,17 +167,17 @@ def test_materialized_voices_refuse_clip_that_contradicts_profile(tmp_path: Path
 # the same rich-male plan with no clip or manifest entry yet, so the voices
 # step must design one; attempts are pre-placed as real clips at their
 # content-addressed paths, which the design call reuses without the network
-def unprepared_project(path: Path) -> Path:
-    project = planned_project(path, 110.0)
+def unprepared_project(path: Path, description: str = MALE_DESCRIPTION) -> Path:
+    project = planned_project(path, 110.0, description)
     (project / "voices" / "groghe.wav").unlink()
     (project / "breeze_voices.json").unlink()
     return project
 
 
-def attempt_clip(project: Path, attempt: int, f0: float) -> Path:
+def attempt_clip(project: Path, attempt: int, f0: float, instruction: str = MALE_DESCRIPTION) -> Path:
     from src.breeze_voices import design_attempt_path, design_seed
 
-    return voiced_wav(design_attempt_path(project, "groghe", MALE_DESCRIPTION, design_seed(1000, attempt)), f0)
+    return voiced_wav(design_attempt_path(project, "groghe", instruction, design_seed(1000, attempt)), f0)
 
 
 def test_design_retry_tries_a_new_seed_after_a_rejected_clip(tmp_path: Path) -> None:
@@ -189,12 +193,53 @@ def test_design_retry_tries_a_new_seed_after_a_rejected_clip(tmp_path: Path) -> 
 
 
 def test_design_fails_closed_when_every_seed_contradicts_profile(tmp_path: Path) -> None:
-    from src.breeze_voices import MAX_DESIGN_ATTEMPTS
+    from src.breeze_voices import MAX_DESIGN_ATTEMPTS, design_instructions
 
     project = unprepared_project(tmp_path / "book")
-    for attempt in range(MAX_DESIGN_ATTEMPTS):
-        attempt_clip(project, attempt, 200.0 + attempt * 5)
+    for attempt, instruction in enumerate(design_instructions(MALE_DESCRIPTION, RICH_MALE)):
+        attempt_clip(project, attempt, 200.0 + attempt * 5, instruction)
     with pytest.raises(ValueError, match=f"never matched its profile after {MAX_DESIGN_ATTEMPTS} attempts"):
         prepare_breeze_voices(project)
     assert not (project / "voices" / "groghe.wav").exists()
     assert not (project / "breeze_voices.json").exists()
+
+
+def test_design_instructions_fall_back_to_calm_low_register_for_adult_males() -> None:
+    from src.breeze_voices import (
+        LOW_REGISTER_CUE,
+        MAX_DESIGN_ATTEMPTS,
+        VERBATIM_DESIGN_ATTEMPTS,
+        design_instructions,
+    )
+    from src.voice_acoustic import loud_delivery_terms, strip_loud_delivery
+
+    calm = strip_loud_delivery(LOUD_DESCRIPTION)
+    assert not loud_delivery_terms(calm)
+    assert "rich low baritone" in calm and "British English" in calm and "Gruff yet hearty" in calm
+    plan = design_instructions(LOUD_DESCRIPTION, RICH_MALE)
+    assert len(plan) == MAX_DESIGN_ATTEMPTS
+    assert plan[:VERBATIM_DESIGN_ATTEMPTS] == [LOUD_DESCRIPTION] * VERBATIM_DESIGN_ATTEMPTS
+    assert set(plan[VERBATIM_DESIGN_ATTEMPTS:]) == {f"{calm} {LOW_REGISTER_CUE}"}
+    # a calm description still gets the low-register cue: calm wording alone measured too high
+    quiet = design_instructions(MALE_DESCRIPTION, RICH_MALE)
+    assert quiet[:VERBATIM_DESIGN_ATTEMPTS] == [MALE_DESCRIPTION] * VERBATIM_DESIGN_ATTEMPTS
+    assert set(quiet[VERBATIM_DESIGN_ATTEMPTS:]) == {f"{MALE_DESCRIPTION} {LOW_REGISTER_CUE}"}
+    teen = {"gender": "male", "age_band": "teen", "vocal_size": "light"}
+    assert design_instructions(LOUD_DESCRIPTION, teen) == [LOUD_DESCRIPTION] * MAX_DESIGN_ATTEMPTS
+    assert design_instructions(LOUD_DESCRIPTION, ADULT_FEMALE) == [LOUD_DESCRIPTION] * MAX_DESIGN_ATTEMPTS
+
+
+def test_loud_design_rejected_for_pitch_is_redesigned_with_calm_instruction(tmp_path: Path) -> None:
+    from src.breeze_voices import LOW_REGISTER_CUE, VERBATIM_DESIGN_ATTEMPTS
+    from src.voice_acoustic import strip_loud_delivery
+
+    project = unprepared_project(tmp_path / "book", LOUD_DESCRIPTION)
+    for attempt in range(VERBATIM_DESIGN_ATTEMPTS):
+        attempt_clip(project, attempt, 215.0, LOUD_DESCRIPTION)
+    fallback = f"{strip_loud_delivery(LOUD_DESCRIPTION)} {LOW_REGISTER_CUE}"
+    accepted = attempt_clip(project, VERBATIM_DESIGN_ATTEMPTS, 115.0, fallback).read_bytes()
+    manifest = json.loads(prepare_breeze_voices(project).read_text())
+    assert (project / "voices" / "groghe.wav").read_bytes() == accepted
+    assert manifest["groghe"]["description"] == LOUD_DESCRIPTION
+    assert manifest["groghe"]["design_instruction"] == fallback
+    require_materialized_voices(project, "breeze")

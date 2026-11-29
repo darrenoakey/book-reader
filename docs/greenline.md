@@ -116,3 +116,13 @@ deployed-healthy commit.
   bypassable — the reference-transaction hook is the real lock).
 - `pre-push` — refuses direct pushes to `main` unless the gate sets
   `allow-push`.
+
+## Gate must run detached and needs the 35b primary healthy
+
+`greenline submit` runs the selective check, which includes live-native tests
+(`hour_runner_test.py::test_extend_appearances_real_native`,
+`test_native_fault_then_next_valid_chapter_persists_across_restart`) that call
+the Boringstack 35b (`10.0.0.42:11436`). These retry forever against a degraded
+primary (HTTP 501/000) and hang the gate. Always run `greenline submit`
+DETACHED and sleep on it; confirm the 35b primary answers a real
+`/v1/chat/completions` (not just ICMP) before submitting.

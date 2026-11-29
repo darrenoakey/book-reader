@@ -18,6 +18,7 @@ from __future__ import annotations
 import functools
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 FFMPEG_NAME = "ffmpeg"
@@ -88,6 +89,76 @@ def describe() -> dict[str, str | None]:
 # a worker re-exec'd by an already-running pipeline must not lose a resolution
 # that only this process could make, so the resolved binary's directory is
 # prepended for children the pipeline starts itself.
+# ##################################################################
+# duck mix
+# mix a music bed under a voice track, sidechained so the bed dips under speech
+# and swells in the gaps. Output length == voice length (amix duration=first),
+# so a chapter timeline built from the voice wav stays valid: mixing never
+# changes duration. The bed is faded out over its last `fade_out` seconds.
+def duck_mix(
+    voice: Path,
+    bed: Path,
+    out: Path,
+    *,
+    bed_volume: float = 0.35,
+    fade_out: float = 2.0,
+    sample_rate: int = 24000,
+    timeout: float = 300.0,
+) -> Path:
+    duration = _duration(voice, timeout=timeout)
+    fade_start = max(0.0, duration - fade_out)
+    # sidechaincompress has a lookahead that trims ~13 ms off the head of the
+    # ducked bed; padding the voice key with trailing silence (and using it as
+    # the amix "first" input) keeps the mix's end aligned to the narration, and
+    # apad+atrim then pins the output to exactly the narration length so the
+    # intro timeline is untouched (amix alone returns voice minus the lookahead).
+    pad = 0.1
+    filter_complex = (
+        f"[1:a]volume={bed_volume},afade=t=out:st={fade_start:.3f}:d={fade_out:.3f}[bed];"
+        f"[0:a]apad=pad_dur={pad}[voicepad];"
+        f"[bed][voicepad]sidechaincompress=threshold=0.02:ratio=8:attack=40:release=800:makeup=1[duck];"
+        f"[duck][voicepad]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95,"
+        f"apad,atrim=0:{duration:.3f},asetpts=N/SR/TB"
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg(),
+        "-y",
+        "-i",
+        str(voice),
+        "-i",
+        str(bed),
+        "-filter_complex",
+        filter_complex,
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+        str(out),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg duck_mix failed: {result.stderr[-400:]}")
+    return out
+
+
+def _duration(path: Path, *, timeout: float = 120.0) -> float:
+    cmd = [
+        ffprobe(),
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(path),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffprobe duration failed: {result.stderr}")
+    return float(result.stdout.strip())
+
+
 def child_path() -> str:
     path = os.environ.get("PATH", "")
     try:
@@ -106,6 +177,7 @@ __all__ = [
     "MediaToolMissing",
     "child_path",
     "describe",
+    "duck_mix",
     "ffmpeg",
     "ffprobe",
     "resolve",

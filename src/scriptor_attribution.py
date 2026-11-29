@@ -237,9 +237,9 @@ def passage_bounds(text: str, limit: int = PASSAGE_CHARS) -> list[tuple[int, int
 
 
 def _mentions(text: str, char: Character) -> bool:
-    lowered = text.casefold()
+    lowered = unicodedata.normalize("NFKC", text).replace("\u2019", "'").casefold()
     return any(
-        len(name.strip()) >= 2 and re.search(rf"(?<!\w){re.escape(name.strip().casefold())}(?!\w)", lowered)
+        len(name.strip()) >= 2 and re.search(rf"(?<!\w){re.escape(unicodedata.normalize("NFKC", name.strip()).replace("\u2019", "'").casefold())}(?!\w)", lowered)
         for name in (char.name, *char.aliases)
     )
 

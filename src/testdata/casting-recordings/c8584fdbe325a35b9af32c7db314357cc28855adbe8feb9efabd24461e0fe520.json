@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "router": {
+    "primary": {
+      "url": "http://10.0.0.42:11434",
+      "ping_host": "10.0.0.42",
+      "model": "qwen3.6:35b-a3b",
+      "style": "ollama",
+      "num_ctx": 32768,
+      "think": false,
+      "expected_identity": null
+    },
+    "backup": {
+      "url": "http://127.0.0.1:11434",
+      "ping_host": "127.0.0.1",
+      "model": "qwen3:8b",
+      "style": "ollama",
+      "num_ctx": 40960,
+      "think": false,
+      "expected_identity": null
+    }
+  },
+  "routes_used": [
+    "qwen3.6:35b-a3b"
+  ],
+  "request": {
+    "prompt": "You are designing a voice for an audiobook character. Output a concise (60-100 word) voice description suitable for TTS voice cloning.\n\nAudiobook character voice for TTS cloning.\n\nCAST PLAN CONSTRAINTS (authoritative — the description MUST match all of these;\nuse \"unknown\" fields as freedom, never invent a value for them):\nGender: male\nAge: adult (about 38)\nAccent: British English (South London)\nVocal size: rich\nMust sound clearly distinct from: gerald\nEstablished facts: Marcus, 38, Black British jazz pianist who grew up in South London.; Rich, unhurried baritone with a South London accent.\n\nCharacter id: marcus\nBio: A quiet Chicago domestic story: Elena, an Italian-American architect, and her partner Marcus, a Black British jazz pianist who grew up in South London, share an apartment with Elena's teenage nieces Kaya and Rosa, twins raised in the same Chicago household. Gerald is the building's elderly Welsh caretaker. Diane is a middle-aged American neighbor. The Station Man sells train tickets in a booth. Marcus, 38, Black British jazz pianist who grew up in South London; rich, unhurried baritone with a South London accent.\n\nThis description designs ONE short SPOKEN reference clip for every line the character says. Describe ordinary conversation: gender, age, accent/dialect, pitch, timbre, pace, emotion and distinctive speaking traits. A singer, musician, harper, bard or poet speaks in a plain conversational speaking voice with natural spoken intonation; profession and performance are not speech delivery. Describe one consistent speaking manner, using positive wording. Be specific about acoustic qualities. State gender, age and accent explicitly when the cast plan gives them. Never derive pitch, accent or timbre from race or ethnicity.\n\nOutput the voice description text only. No JSON, no preamble.\n\nYour previous reply was:\nMarcus is a thirty-eight-year-old Black British male with a rich, unhurried baritone voice rooted in South London. His speech features a warm, resonant timbre with a relaxed pace, reflecting his jazz pianist background. He speaks with clear, natural intonation and a calm, confident demeanor. The accent displays distinct South London phonetic traits. His vocal quality is deep and smooth, offering a sophisticated yet approachable tone that remains distinctly separate from other characters like Gerald.\n\nIt contradicted the casting plan:\n- description has no 'adult' age cue\n\nRewrite the voice description so it satisfies EVERY constraint exactly (state the correct gender, age band and accent explicitly, including a literal age cue for 'adult'). Output the voice description text only.",
+    "temperature": 0.2,
+    "max_tokens": 4096
+  },
+  "response": "Marcus is an adult male, approximately thirty-eight years old, with a rich, unhurried baritone voice rooted in South London British English. His speech features a warm, resonant timbre and a relaxed pace, reflecting his jazz pianist background. He speaks with clear, natural intonation and a calm, confident demeanor. The accent displays distinct South London phonetic traits. His vocal quality is deep and smooth, offering a sophisticated yet approachable tone that remains distinctly separate from other characters like Gerald."
+}

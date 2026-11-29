@@ -8,7 +8,7 @@ import unicodedata
 from pathlib import Path
 
 from src.data_recovery import OperationalError, RecoveryLedger, is_data_error
-from src.hourly_spans import classify_spans
+from src.hourly_spans import attribution_label, classify_spans
 from src.llm import ask
 
 
@@ -74,7 +74,7 @@ def chunk_text(text: str, chunk_size: int = 4000, overlap: int = 0) -> list[str]
 CHUNK_SIZE = 4000
 MAX_ATTEMPTS = 6
 RETRY_DELAY_SECONDS = 5
-SCRIPT_VERSION = 4  # not bumped: a new fingerprint would regenerate cached scripts and shift line indexes under already-rendered audio
+SCRIPT_VERSION = 5  # bumped for sung-song entries (src/song_detect.py); regenerates cached scripts once
 MIN_COVERAGE = 0.7
 MAX_COVERAGE = 1.4
 META_SUFFIX = ".meta.json"
@@ -145,6 +145,37 @@ def _entry_pair(entry: object) -> tuple[str, str]:
     return speaker, text
 
 
+# ##################################################################
+# sung-song entry
+# a confirmed song is one script entry whose value is {"song": {...}} keyed by
+# the singer. Its "text" for coverage/validation is the verbatim lyrics, so the
+# exact-source-coverage check still passes (normalized_words ignores linebreaks).
+def is_song_entry(entry: object) -> bool:
+    return (
+        isinstance(entry, dict)
+        and len(entry) == 1
+        and isinstance(next(iter(entry.values())), dict)
+        and "song" in next(iter(entry.values()))
+    )
+
+
+def song_entry_parts(entry: dict) -> tuple[str, dict]:
+    ((speaker, payload),) = entry.items()
+    song = payload["song"]
+    if not isinstance(song, dict) or not isinstance(song.get("lyrics"), str):
+        raise ScriptGenerationError(f"malformed song entry: {entry!r}"[:200])
+    return speaker, song
+
+
+def _entry_words_text(entry: dict) -> tuple[str, str]:
+    """Return (speaker, coverage_text) for a plain or song entry."""
+    if is_song_entry(entry):
+        speaker, song = song_entry_parts(entry)
+        return speaker, song["lyrics"]
+    speaker, text = _entry_pair(entry)
+    return speaker, text
+
+
 def parse_jsonl_strict(text: str) -> list[dict]:
     """Parse a model response; any non-blank, non-fence line that is not a valid entry rejects the whole response."""
     result = []
@@ -201,7 +232,7 @@ def validate_script_lines(
     if not source_words or not body:
         raise ScriptGenerationError("script has no source coverage")
     for entry in body:
-        speaker, text = _entry_pair(entry)
+        speaker, text = _entry_words_text(entry)
         if speaker not in allowed or not text.strip():
             raise ScriptGenerationError("script has unknown speaker or empty text")
         script_words.extend(normalized_words(text))
@@ -226,7 +257,12 @@ def script_fingerprint(
     chapter_title: str,
     speaker_ids: list[str],
     is_intro: bool = False,
+    names: dict[str, str] | None = None,
+    aliases: dict[str, str] | None = None,
+    engine: dict[str, str] | None = None,
 ) -> str:
+    from src.song_detect import DETECTOR_VERSION
+
     material = json.dumps(
         {
             "version": SCRIPT_VERSION,
@@ -235,6 +271,10 @@ def script_fingerprint(
             "text": hashlib.sha256(chapter_text.encode()).hexdigest(),
             "title": chapter_title,
             "intro": is_intro,
+            "song_detector": DETECTOR_VERSION,
+            "speakers": sorted((sid, (names or {}).get(sid, "")) for sid in speaker_ids),
+            "aliases": sorted((aliases or {}).items()),
+            "attribution": engine if engine is not None else attribution_label(),
         },
         sort_keys=True,
     )
@@ -330,20 +370,92 @@ def source_opens_with_title(chapter_text: str, chapter_title: str) -> bool:
     return normalized_words(leading)[: len(normalized_words(chapter_title))] == normalized_words(chapter_title)
 
 
-async def generate_chapter_script(chapter_text: str, chapter_title: str, speaker_ids: list[str]) -> list[dict]:
+async def generate_chapter_script(
+    chapter_text: str, chapter_title: str, speaker_ids: list[str],
+    names: dict[str, str] | None = None, aliases: dict[str, str] | None = None,
+) -> list[dict]:
     # The model chooses only a speaker ID. immutable_spans retains each source
     # sentence byte-for-byte, so a smaller backup model cannot omit or rewrite
     # narration while the existing canonical JSONL/cache contract is unchanged.
     # The spoken heading is prepended only when the source does not already open
     # with it; otherwise the narrator said the chapter title twice.
     opens_with_title = source_opens_with_title(chapter_text, chapter_title)
-    body = await classify_spans(chapter_text, speaker_ids)
+    body = await _attribute_body(chapter_text, speaker_ids, names=names, aliases=aliases)
     lines = body if opens_with_title else [{"narrator": chapter_title}, *body]
     # include_title=True tells the coverage check to compare line 0 as source
     # prose. That is true exactly when the source itself opens with the heading;
     # a synthetic heading absent from the source must not be counted.
     validate_script_lines(lines, chapter_text, speaker_ids, include_title=opens_with_title)
     return lines
+
+
+# ##################################################################
+# attribute body with song detection
+# songs are found and confirmed on the raw text, then removed from the text
+# handed to the span classifier; the confirmed blocks are re-inserted at their
+# original positions as single sung-song entries so source coverage is exact.
+async def _attribute_body(
+    chapter_text: str,
+    speaker_ids: list[str],
+    names: dict[str, str] | None = None,
+    aliases: dict[str, str] | None = None,
+) -> list[dict]:
+    from src import song_detect
+
+    try:
+        songs = await song_detect.detect_songs(chapter_text, speaker_ids)
+    except (RuntimeError, OSError, ValueError):
+        # detection is best-effort; on any detector failure fall back to the
+        # plain classifier so a chapter is never lost to a song-detector bug.
+        songs = []
+    if not songs:
+        return await classify_spans(chapter_text, speaker_ids, approved_aliases=aliases, names=names)
+
+    # apply non-overlapping song spans in source order.
+    songs.sort(key=lambda s: s["span"][0])
+    accepted: list[dict] = []
+    cursor = 0
+    for song in songs:
+        start, end = song["span"]
+        if start < cursor:
+            continue  # overlaps an already-accepted span; skip
+        accepted.append({**song, "span": (start, end)})
+        cursor = end
+
+    lines: list[dict] = []
+    cursor = 0
+    for song in accepted:
+        start, end = song["span"]
+        before = chapter_text[cursor:start]
+        if before.strip():
+            lines.extend(await classify_spans(before, speaker_ids, approved_aliases=aliases, names=names))
+        lines.append(_song_entry(song, speaker_ids))
+        cursor = end
+    tail = chapter_text[cursor:]
+    if tail.strip():
+        lines.extend(await classify_spans(tail, speaker_ids, approved_aliases=aliases, names=names))
+    return lines
+
+
+def _song_entry(song: dict, speaker_ids: list[str]) -> dict:
+    singer = song["singer"] if song["singer"] in speaker_ids else "narrator"
+    sid = _song_id(song)
+    return {
+        singer: {
+            "song": {
+                "lyrics": song["lyrics"],
+                "style": song["style"],
+                "song_id": sid,
+                "title": song["title"],
+            }
+        }
+    }
+
+
+def _song_id(song: dict) -> str:
+    from src.music_gen import song_id
+
+    return song_id(style=song["style"], lyrics=song["lyrics"], seed=42001, kind="song")
 
 
 # ##################################################################
@@ -355,8 +467,9 @@ async def generate_script_for_file(chapter_path: Path, script_dir: Path, speaker
     chapter_text = chapter_path.read_text(encoding="utf-8")
     chapter_title = chapter_path.stem.split("-", 1)[-1].replace("_", " ").title()
     is_intro = chapter_path.name == "00-intro.txt"
-    fingerprint = script_fingerprint(chapter_text, chapter_title, speaker_ids, is_intro)
-    cached = load_cached_script(script_path, fingerprint, allow_legacy=True)
+    names, aliases = load_character_names(script_dir.parent, speaker_ids)
+    fingerprint = script_fingerprint(chapter_text, chapter_title, speaker_ids, is_intro, names, aliases)
+    cached = load_cached_script(script_path, fingerprint)
     if cached is not None:
         if is_intro:
             return script_path
@@ -368,7 +481,7 @@ async def generate_script_for_file(chapter_path: Path, script_dir: Path, speaker
     if is_intro:
         lines = [{"narrator": chapter_text}]
     else:
-        lines = await generate_chapter_script(chapter_text, chapter_title, speaker_ids)
+        lines = await generate_chapter_script(chapter_text, chapter_title, speaker_ids, names, aliases)
         # the prepended heading is only extra when the source does not open with it
         validate_script_lines(
             lines,
@@ -378,6 +491,34 @@ async def generate_script_for_file(chapter_path: Path, script_dir: Path, speaker
         )
     await asyncio.to_thread(write_canonical_script, script_path, lines, fingerprint)
     return script_path
+
+
+def load_character_names(output_dir: Path, speaker_ids: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Load cast labels for the voiced roster; absent supplementary cast keeps legacy ID labels."""
+    path = output_dir / "characters.json"
+    if not path.exists():
+        return {}, {}
+    try:
+        characters = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise OperationalError("characters_unreadable", f"characters.json is unreadable: {path}") from error
+    if not isinstance(characters, dict):
+        raise OperationalError("characters_invalid", f"characters.json is not an object: {path}")
+    names: dict[str, str] = {}
+    aliases: dict[str, str] = {}
+    for sid in speaker_ids:
+        character = characters.get(sid, {})
+        if not isinstance(character, dict):
+            continue
+        name = character.get("name")
+        if isinstance(name, str) and name.strip():
+            names[sid] = name.strip()
+        labels = character.get("aliases", [])
+        if isinstance(labels, list):
+            for label in labels:
+                if isinstance(label, str) and label.strip():
+                    aliases[label.strip()] = sid
+    return names, aliases
 
 
 # ##################################################################

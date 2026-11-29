@@ -12,6 +12,21 @@ PAUSE_AFTER_ANNOUNCEMENT_SEC = 1.0
 SAMPLE_RATE = 24000
 AUDIOBOOK_ASSEMBLY_NAME = "audiobook_assembly.json"
 
+# instrumental yue2 style prompts for the once-per-book music assets.
+INTRO_BED_STYLE = (
+    "instrumental Pernese folk harp interlude, gentle, warm, no vocals, "
+    "calm, ~70 bpm, intimate acoustic"
+)
+STINGER_STYLE = (
+    "short instrumental Pernese folk harp motif, bright, no vocals, "
+    "a single clear flourish"
+)
+INTRO_BED_SEED = 42010
+STINGER_SEED = 42011
+# music assets (yue2) are opt-in so unit tests and non-music runs never touch
+# the GPU; the pipeline's m4b step enables them explicitly.
+GENERATE_MUSIC_ASSETS = False
+
 
 # ##################################################################
 # number duplicate titles
@@ -76,6 +91,84 @@ def generate_chime(output_path: Path) -> None:
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg chime generation failed: {result.stderr}")
+
+
+# ##################################################################
+# marker sound
+# the per-chapter marker is a generated stinger.wav when one exists, else the
+# deterministic synthesized chime.wav. Callers use this to stay consistent.
+def marker_path(audio_dir: Path) -> Path | None:
+    for name in ("stinger.wav", "chime.wav"):
+        candidate = audio_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+# ##################################################################
+# generate stinger
+# generate the once-per-book chapter stinger via yue2 into audio/stinger.wav;
+# on any failure fall back to the synthesized chime so a marker always exists.
+def generate_stinger(output_dir: Path) -> Path:
+    audio_dir = output_dir / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    stinger_path = audio_dir / "stinger.wav"
+    if stinger_path.is_file():
+        return stinger_path
+    from src import music_gen
+
+    try:
+        wav = music_gen.generate(
+            output_dir,
+            sid=music_gen.song_id(style=STINGER_STYLE, lyrics="", seed=STINGER_SEED, kind="stinger"),
+            style=STINGER_STYLE,
+            lyrics="",
+            seed=STINGER_SEED,
+            kind="stinger",
+            title="chapter stinger",
+        )
+        import os
+
+        os.link(wav, stinger_path)
+        return stinger_path
+    except music_gen.MusicGenerationError:
+        chime_path = audio_dir / "chime.wav"
+        generate_chime(chime_path)
+        return chime_path
+
+
+# ##################################################################
+# apply intro bed
+# mix a ducked instrumental bed under the intro narration, in place, with no
+# duration change so the intro timeline stays valid. Omit it silently (one log
+# line) if the bed cannot be generated or the intro is absent.
+def apply_intro_bed(output_dir: Path) -> None:
+    audio_dir = output_dir / "audio"
+    intro_wav = audio_dir / "00-intro.wav"
+    if not intro_wav.is_file():
+        return
+    from src import music_gen
+    from src.media_tools import duck_mix
+
+    try:
+        bed = music_gen.generate(
+            output_dir,
+            sid=music_gen.song_id(style=INTRO_BED_STYLE, lyrics="", seed=INTRO_BED_SEED, kind="bed"),
+            style=INTRO_BED_STYLE,
+            lyrics="",
+            seed=INTRO_BED_SEED,
+            kind="bed",
+            title="intro bed",
+        )
+    except music_gen.MusicGenerationError as error:
+        print(f"  intro bed unavailable, omitting it ({error})")
+        return
+    tmp = intro_wav.with_name(".00-intro.bed.wav")
+    try:
+        duck_mix(intro_wav, bed, tmp)
+        tmp.replace(intro_wav)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # ##################################################################
@@ -200,7 +293,13 @@ def write_chapter_metadata(chapters: list[dict], output_path: Path) -> None:
 # assemble m4b
 # create final m4b audiobook with chapter markers
 def assemble_m4b(
-    output_dir: Path, title: str, author: str, max_chapters: int = 0, *, require_generated_cover: bool = False
+    output_dir: Path,
+    title: str,
+    author: str,
+    max_chapters: int = 0,
+    *,
+    require_generated_cover: bool = False,
+    generate_music_assets: bool | None = None,
 ) -> Path:
     audio_dir = output_dir / "audio"
     if not audio_dir.exists():
@@ -229,13 +328,21 @@ def assemble_m4b(
                 return m4b_path
     elif m4b_path.exists():
         return m4b_path
-    chapter_files = sorted(f for f in audio_dir.glob("*.wav") if not f.stem.endswith(".announce") and f.stem != "chime")
+    chapter_files = sorted(
+        f
+        for f in audio_dir.glob("*.wav")
+        if not f.stem.endswith(".announce") and f.stem not in {"chime", "stinger"}
+    )
     if max_chapters > 0:
         chapter_files = chapter_files[:max_chapters]
     if not chapter_files:
         raise ValueError("No chapter audio files found")
+    music_assets = GENERATE_MUSIC_ASSETS if generate_music_assets is None else generate_music_assets
+    if music_assets:
+        apply_intro_bed(output_dir)
+        generate_stinger(output_dir)
     generate_all_announcements(output_dir, title, chapter_files)
-    chime_path = audio_dir / "chime.wav"
+    chime_path = marker_path(audio_dir) or (audio_dir / "chime.wav")
     with tempfile.TemporaryDirectory() as tmpdir:
         work_dir = Path(tmpdir)
         chapter_silence_path = work_dir / "chapter_silence.wav"

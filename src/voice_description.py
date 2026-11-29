@@ -82,11 +82,7 @@ def _constraint_text(plan: dict, char_id: str) -> str:
 # closed (better no clip than a wrong-gender one).
 async def _validated_description(char_id: str, prompt: str, plan: dict | None, cache_root: Path | str | None) -> str:
     text = self_description(await query_sonnet(prompt, cache_root))
-    if plan is None:
-        return text
-    profile = plan.get("characters", {}).get(char_id)
-    if profile is None:
-        return text
+    profile = (plan or {}).get("characters", {}).get(char_id) or {}
     violations = description_violations(text, profile)
     if not violations:
         return text
@@ -103,6 +99,18 @@ async def _validated_description(char_id: str, prompt: str, plan: dict | None, c
     text2 = self_description(await query_sonnet(repair, cache_root))
     if not description_violations(text2, profile):
         return text2
+    # Deterministic last resort: if the model re-emitted sung-delivery wording, strip those clauses
+    # programmatically so the result is guaranteed spoken-only rather than failing the whole pipeline.
+    # Only the musical-delivery violation is auto-strippable; a gender/age/accent contradiction still
+    # fails closed (a wrong-gender clip is worse than none).
+    from src.voice_acoustic import strip_musical_delivery
+
+    remaining = description_violations(text2, profile)
+    if all("musical/sung delivery" in v for v in remaining):
+        stripped = strip_musical_delivery(text2)
+        if stripped and not description_violations(stripped, profile):
+            print(f"  {char_id}: removed residual sung-delivery wording deterministically")
+            return stripped
     raise ValueError(
         f"voice description for {char_id} contradicts the cast plan after repair: "
         + "; ".join(description_violations(text2, profile))
@@ -140,7 +148,7 @@ use "unknown" fields as freedom, never invent a value for them):
 Character id: {char_id}
 Bio: {bio}
 
-Cover: gender, age, accent/dialect, pitch, timbre, pace, emotion, distinctive vocal traits. Be specific and vivid. State the character's gender, age and accent explicitly when the cast plan gives them. Never derive pitch, accent or timbre from race or ethnicity.
+This description designs ONE short SPOKEN reference clip for every line the character says. Describe ordinary conversation: gender, age, accent/dialect, pitch, timbre, pace, emotion and distinctive speaking traits. A singer, musician, harper, bard or poet speaks in a plain conversational speaking voice with natural spoken intonation; profession and performance are not speech delivery. Describe one consistent speaking manner, using positive wording. Be specific about acoustic qualities. State gender, age and accent explicitly when the cast plan gives them. Never derive pitch, accent or timbre from race or ethnicity.
 
 Output the voice description text only. No JSON, no preamble."""
     if is_narrator:

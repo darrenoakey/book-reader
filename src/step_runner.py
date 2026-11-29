@@ -126,6 +126,11 @@ def run_step(step: str, epub_path: Path, max_chapters: int = 0, resolution: int 
         mark_step_complete(output_dir, "scripts")
 
     elif step == "audio":
+        from src.pronunciation import ensure_lexicon
+
+        # Idempotent: drafts pronunciation.json once from the cast; an existing
+        # (possibly hand-edited) lexicon is a pinned decision and never regen'd.
+        ensure_lexicon(output_dir)
         audio = synthesize_all_chapters(output_dir, max_chapters=max_chapters)
         print(f"Synthesized {len(audio)} audio segments")
         if max_chapters == 0:
@@ -133,7 +138,7 @@ def run_step(step: str, epub_path: Path, max_chapters: int = 0, resolution: int 
 
     elif step == "m4b":
         title, author = get_book_info(output_dir)
-        m4b = assemble_m4b(output_dir, title, author, max_chapters=max_chapters)
+        m4b = assemble_m4b(output_dir, title, author, max_chapters=max_chapters, generate_music_assets=True)
         print(f"Created {m4b}")
         if max_chapters == 0:
             mark_step_complete(output_dir, "m4b")

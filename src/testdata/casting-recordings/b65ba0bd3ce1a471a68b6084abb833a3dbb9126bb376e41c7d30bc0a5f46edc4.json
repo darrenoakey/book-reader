@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "router": {
+    "primary": {
+      "url": "http://10.0.0.42:11436/v1",
+      "ping_host": "10.0.0.42",
+      "model": "qwen3.6:35b-a3b",
+      "style": "openai",
+      "num_ctx": 262144,
+      "think": false,
+      "expected_identity": null
+    },
+    "backup": {
+      "url": "http://127.0.0.1:11434",
+      "ping_host": "127.0.0.1",
+      "model": "qwen3:8b",
+      "style": "ollama",
+      "num_ctx": 40960,
+      "think": false,
+      "expected_identity": "Darrens-MacBook-Pro"
+    }
+  },
+  "routes_used": [
+    "qwen3.6:35b-a3b"
+  ],
+  "request": {
+    "prompt": "Based on this book's title, author, and sample text, describe the ideal narrator.\n\nBook: \"Ferry Tales Two\" by A. Writer\n\nSample text:\nYears later the ferry house was quiet. Corvin Ashby came up the jetty with a lantern. His voice was a gravelly bass that rolled across the water when he called out.\n\n\"Is anyone still awake?\" Corvin called.\n\nMira Holt answered from the doorway. \"Only me,\" she said. \"Come in out of the wind.\"\n\nMira listened to the boats knock together. Old Dunstan, the ferryman, had a thin, high-pitched voice that carried from the far bank.\n\n\"Tomorrow we cross,\" Corvin said.\n\n\nThe narrator should have:\n- Clarity and authority as a foundation\n- A tone that matches the book's mood and genre\n- Subtle personality influenced by what we know about the author or story\n\nReturn ONLY valid JSON:\n{\n  \"name\": \"Narrator\",\n  \"bio\": \"A detailed description of the narrator's voice, tone, and personality for this specific book\"\n}",
+    "temperature": 0.2,
+    "max_tokens": 4096
+  },
+  "response": "{\n    \"name\": \"The Atmospheric Chronicler\",\n    \"bio\": \"This narrator possesses a grounded, gravelly authority that mirrors Corvin Ashby’s own voice, establishing a sense of timeless stability amidst the quiet solitude of the ferry house. The tone is intimate yet detached, functioning like a local legend or a weathered logbook entry that observes the characters with gentle precision. It favors sensory details—the knock of boats, the chill of wind—to build an immersive, slightly melancholic atmosphere appropriate for a collection of 'Ferry Tales.' The personality is subtly rustic and observant, reflecting the author's likely focus on human connection against a backdrop of natural elements, delivering dialogue and description with a rhythmic, rolling cadence that feels both ancient and immediate.\"\n}"
+}

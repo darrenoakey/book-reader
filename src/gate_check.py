@@ -59,6 +59,8 @@ MOVIE_PATHS = {
     "src/arbiter_tts_test.py",
     "src/audio_synth.py",
     "src/audio_synth_test.py",
+    "src/pronunciation.py",
+    "src/pronunciation_test.py",
     "src/breeze_voices.py",
     "src/character_analysis.py",
     "src/character_analysis_test.py",
@@ -128,6 +130,9 @@ RECOVERY_TESTS = (
     "src/data_recovery_test.py",
     "src/catchup_runner_test.py",
     "src/audio_synth_test.py",
+    "src/audio_synth_song_test.py",
+    "src/m4b_music_test.py",
+    "src/series_bio_test.py",
     "src/cast_freeze_test.py",
     "src/cast_index_test.py",
     "src/wide_bio_test.py",
@@ -149,12 +154,17 @@ RECOVERY_TESTS = (
     "src/noveliser_import_test.py",
     "src/cast_plan_test.py",
     "src/narrator_voice_test.py",
+    "src/relationships_test.py",
     # audiobook production consumes data_recovery through the pipeline, cover,
     # verification and publish steps, so a recovery change must re-run them.
     "src/audiobook_cover_test.py",
     "src/audiobook_request_test.py",
     "src/audiobook_verify_test.py",
     "src/m4b_assemble_test.py",
+    # pronunciation lexicon raises typed OperationalError from data_recovery
+    # for unreadable/invalid lexicons and parent cycles, so a recovery change
+    # must re-run its suite too.
+    "src/pronunciation_test.py",
 )
 
 
@@ -183,9 +193,9 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/m4b_assemble_test.py": ("src/m4b_assemble_test.py",),
     "src/movie_resolution.py": ("src/movie_resolution_test.py", "src/movie_assemble_test.py"),
     "src/movie_resolution_test.py": ("src/movie_resolution_test.py",),
-    "src/pipeline.py": ("src/movie_resolution_test.py", "src/pipeline_test.py", "src/noveliser_import_test.py"),
+    "src/pipeline.py": ("src/movie_resolution_test.py", "src/pipeline_test.py", "src/noveliser_import_test.py", "src/pronunciation_test.py"),
     "src/pipeline_test.py": ("src/pipeline_test.py",),
-    "src/step_runner.py": ("src/movie_resolution_test.py", "src/step_runner_test.py", "src/noveliser_import_test.py"),
+    "src/step_runner.py": ("src/movie_resolution_test.py", "src/step_runner_test.py", "src/noveliser_import_test.py", "src/pronunciation_test.py"),
     "src/noveliser_import.py": ("src/noveliser_import_test.py", "src/pipeline_test.py", "src/step_runner_test.py"),
     "src/noveliser_import_test.py": ("src/noveliser_import_test.py",),
     "src/step_runner_test.py": ("src/step_runner_test.py",),
@@ -201,8 +211,26 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/voice_description_test.py": ("src/voice_description_test.py",),
     "src/kokoro_voices_test.py": ("src/kokoro_voices_test.py",),
     "src/kokoro_f0_table.py": ("src/kokoro_f0_table_test.py", "src/kokoro_voices_test.py"),
+    # pronunciation lexicon: its own pure-function tests, plus the audio choke
+    # point that applies respellings and binds them into the line cache.
+    "src/pronunciation.py": ("src/pronunciation_test.py", "src/audio_synth_test.py"),
+    "src/pronunciation_test.py": ("src/pronunciation_test.py",),
     "src/kokoro_f0_table_test.py": ("src/kokoro_f0_table_test.py",),
-    "src/cast_plan.py": ("src/cast_plan_test.py", "src/cast_plan_module_test.py"),
+    "src/cast_plan.py": ("src/cast_plan_test.py", "src/cast_plan_module_test.py", "src/cast_plan_age_test.py"),
+    "src/cast_plan_age_test.py": ("src/cast_plan_age_test.py",),
+    # cross-character age coherence: the plan validator and the acoustic band check share its table
+    "src/age_constraints.py": (
+        "src/age_constraints_test.py", "src/cast_plan_age_test.py", "src/cast_plan_module_test.py",
+        "src/cast_plan_test.py", "src/voice_acoustic_test.py",
+    ),
+    "src/age_constraints_test.py": ("src/age_constraints_test.py",),
+    "src/relationships.py": (
+        "src/relationships_test.py", "src/role_aliases_test.py", "src/cast_plan_age_test.py",
+        "src/cast_plan_test.py", "src/character_analysis_test.py",
+    ),
+    "src/relationships_test.py": ("src/relationships_test.py",),
+    "src/role_aliases.py": ("src/role_aliases_test.py", "src/character_analysis_test.py"),
+    "src/role_aliases_test.py": ("src/role_aliases_test.py",),
     "src/cast_plan_test.py": ("src/cast_plan_test.py",),
     "src/cast_plan_module_test.py": ("src/cast_plan_module_test.py",),
     "src/voice_description.py": (
@@ -215,6 +243,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/voice_acoustic.py": (
         "src/voice_acoustic_test.py",
         "src/cast_plan_test.py",
+        "src/age_constraints_test.py",
     ),
     "src/source_extend.py": ("src/source_extend_test.py",),
     "src/source_extend_test.py": ("src/source_extend_test.py",),
@@ -281,7 +310,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/movie_images_test.py": ("src/movie_images_test.py",),
     "src/arbiter_tts.py": ("src/arbiter_tts_test.py", "src/movie_images_test.py"),
     "src/arbiter_tts_test.py": ("src/arbiter_tts_test.py",),
-    "src/audio_synth.py": ("src/audio_synth_test.py", "src/data_recovery_test.py"),
+    "src/audio_synth.py": ("src/audio_synth_test.py", "src/audio_synth_song_test.py", "src/data_recovery_test.py", "src/pronunciation_test.py"),
     "src/audiobook_cover.py": ("src/audiobook_cover_test.py",),
     "src/audiobook_cover_test.py": ("src/audiobook_cover_test.py",),
     "src/audiobook_library.py": ("src/audiobook_library_test.py", "src/audiobook_request_test.py"),
@@ -291,6 +320,13 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/books_delivery.py": ("src/books_delivery_test.py", "src/audiobook_request_test.py"),
     "src/books_delivery_test.py": ("src/books_delivery_test.py",),
     "src/audio_synth_test.py": ("src/audio_synth_test.py",),
+    # sung-song synthesis: plan_chapter's song branch consumes the music cache
+    "src/audio_synth_song_test.py": ("src/audio_synth_song_test.py",),
+    "src/song_detect.py": ("src/song_detect_test.py", "src/script_generate_test.py"),
+    "src/song_detect_test.py": ("src/song_detect_test.py",),
+    "src/music_gen.py": ("src/music_gen_test.py", "src/audio_synth_song_test.py", "src/m4b_music_test.py"),
+    "src/music_gen_test.py": ("src/music_gen_test.py",),
+    "src/m4b_music_test.py": ("src/m4b_music_test.py",),
     "src/breeze_voices.py": ("src/hour_runner_test.py", "src/breeze_voices_test.py"),
     "src/kokoro_voices.py": ("src/kokoro_voices_test.py", "src/kokoro_f0_table_test.py", "src/cast_plan_test.py", "src/cast_plan_module_test.py"),
     "src/breeze_voices_test.py": ("src/breeze_voices_test.py",),
@@ -299,7 +335,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/text_ingest.py": ("src/text_ingest_test.py",),
     "src/text_ingest_test.py": ("src/text_ingest_test.py",),
     "src/state_test.py": ("src/state_test.py",),
-    "src/character_analysis.py": ("src/character_analysis_test.py", "src/data_recovery_test.py"),
+    "src/character_analysis.py": ("src/character_analysis_test.py", "src/data_recovery_test.py", "src/relationships_test.py"),
     "src/casting_llm.py": ("src/casting_llm_test.py", "src/cast_plan_test.py"),
     "src/casting_llm_test.py": ("src/casting_llm_test.py",),
     "src/voice_assets.py": ("src/voice_assets_test.py", "src/breeze_voices_test.py", "src/voice_clone_test.py", "src/tts_engine_test.py", "src/audio_synth_test.py", "src/hour_runner_test.py"),
@@ -317,7 +353,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/series_voices_test.py": ("src/series_voices_test.py",),
     "src/epub_extract.py": ("src/epub_extract_test.py", "src/audiobook_cover_test.py", "src/movie_resolution_test.py"),
     "src/epub_extract_test.py": ("src/epub_extract_test.py",),
-    "src/m4b_assemble.py": ("src/m4b_assemble_test.py", "src/audiobook_verify_test.py"),
+    "src/m4b_assemble.py": ("src/m4b_assemble_test.py", "src/audiobook_verify_test.py", "src/m4b_music_test.py"),
     # the durable narrator voice policy: describes the narrator for the voices
     # step, constrains the cast-plan narrator row, and is consulted per request
     "src/narrator_voice.py": (
@@ -328,7 +364,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
     # the detached real-synthesis proof is exercised by the policy's own suite
     "src/narrator_voice_proof.py": ("src/narrator_voice_test.py",),
     # the shared media-binary resolver every rendering module executes
-    "src/media_tools.py": ("src/media_tools_test.py", "src/audio_synth_test.py", "src/m4b_assemble_test.py", "src/audiobook_verify_test.py", "src/audiobook_request_test.py", "src/hour_continue_test.py", "src/movie_assemble_test.py"),
+    "src/media_tools.py": ("src/media_tools_test.py", "src/audio_synth_test.py", "src/m4b_assemble_test.py", "src/audiobook_verify_test.py", "src/audiobook_request_test.py", "src/hour_continue_test.py", "src/movie_assemble_test.py", "src/m4b_music_test.py", "src/music_gen_test.py"),
     "src/media_tools_test.py": ("src/media_tools_test.py",),
 }
 
@@ -345,7 +381,25 @@ MOVIE_PATHS.update({
     "src/voice_assets.py", "src/voice_assets_test.py", "src/voice_clone.py", "src/tts_engine.py", "src/state.py", "src/kokoro_voices.py",
     "src/media_tools.py", "src/media_tools_test.py",
     "src/narrator_voice.py", "src/narrator_voice_test.py", "src/narrator_voice_proof.py",
+    "src/pronunciation.py", "src/pronunciation_test.py",
+    "src/song_detect.py", "src/song_detect_test.py", "src/music_gen.py", "src/music_gen_test.py",
+    "src/m4b_music_test.py", "src/audio_synth_song_test.py",
+    "src/age_constraints.py", "src/age_constraints_test.py", "src/relationships.py", "src/relationships_test.py",
+    "src/role_aliases.py", "src/role_aliases_test.py", "src/cast_plan_age_test.py",
+    # series biography + explicit speaking-voice evidence (Feature F)
+    "src/series_bio.py", "src/series_bio_test.py", "src/voice_evidence.py", "src/voice_evidence_test.py",
 })
+
+# Song-detector recordings contain only real backend responses; changes re-run their consumer.
+for _song_recording in (ROOT / "src/testdata/song-recordings").glob("*.json"):
+    MOVIE_PATHS.add(_song_recording.relative_to(ROOT).as_posix())
+    IMPACT[_song_recording.relative_to(ROOT).as_posix()] = ("src/song_detect_test.py",)
+
+# Series biography + speaking-voice evidence select their own suites plus the cast consumers.
+IMPACT["src/series_bio.py"] = ("src/series_bio_test.py", "src/cast_plan_test.py", "src/character_analysis_test.py")
+IMPACT["src/series_bio_test.py"] = ("src/series_bio_test.py",)
+IMPACT["src/voice_evidence.py"] = ("src/voice_evidence_test.py", "src/cast_plan_test.py", "src/character_analysis_test.py")
+IMPACT["src/voice_evidence_test.py"] = ("src/voice_evidence_test.py",)
 
 # Casting recordings contain only real backend responses; changes re-run their consumers.
 for _recording in (ROOT / "src/testdata/casting-recordings").glob("*.json"):

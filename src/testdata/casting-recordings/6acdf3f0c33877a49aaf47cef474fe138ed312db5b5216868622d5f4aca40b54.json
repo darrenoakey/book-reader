@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "router": {
+    "primary": {
+      "url": "http://10.0.0.42:11434",
+      "ping_host": "10.0.0.42",
+      "model": "qwen3.6:35b-a3b",
+      "style": "ollama",
+      "num_ctx": 32768,
+      "think": false,
+      "expected_identity": null
+    },
+    "backup": {
+      "url": "http://127.0.0.1:11434",
+      "ping_host": "127.0.0.1",
+      "model": "qwen3:8b",
+      "style": "ollama",
+      "num_ctx": 40960,
+      "think": false,
+      "expected_identity": null
+    }
+  },
+  "routes_used": [
+    "qwen3.6:35b-a3b"
+  ],
+  "request": {
+    "prompt": "You are designing a voice for an audiobook character. Output a concise (60-100 word) voice description suitable for TTS voice cloning.\n\nAudiobook character voice for TTS cloning.\n\nCAST PLAN CONSTRAINTS (authoritative — the description MUST match all of these;\nuse \"unknown\" fields as freedom, never invent a value for them):\nGender: male\nAge: adult\nAccent: unknown\nVocal size: rich\nMust sound clearly distinct from: old_dunstan\nEstablished facts: stated in the text: His voice was a gravelly bass; male; appears to be an adult; gravelly bass voice\nStated voice (from text): the book itself says how this character speaks; this outranks every inferred trait above:\n- “His voice was a gravelly bass” (Ferry_02, 01-chapter_1)\n\nCharacter id: corvin_ashby\nBio: Gravelly bass voice; male; appears to be an adult based on context of being a ferryman's companion and calling out across water.\n\nThis description designs ONE short SPOKEN reference clip for every line the character says. Describe ordinary conversation: gender, age, accent/dialect, pitch, timbre, pace, emotion and distinctive speaking traits. A singer, musician, harper, bard or poet speaks in a plain conversational speaking voice with natural spoken intonation; profession and performance are not speech delivery. Describe one consistent speaking manner, using positive wording. Be specific about acoustic qualities. State gender, age and accent explicitly when the cast plan gives them. Never derive pitch, accent or timbre from race or ethnicity.\n\nOutput the voice description text only. No JSON, no preamble.",
+    "temperature": 0.2,
+    "max_tokens": 4096
+  },
+  "response": "Male adult with a rich, gravelly bass voice. The tone is deep and resonant, carrying significant weight and texture suitable for projecting across water. Pitch remains consistently low, creating a commanding yet grounded presence. Timbre is rough and sandy, adding distinct character without being harsh. Pace is steady and deliberate, reflecting an authoritative demeanor. Emotion is neutral but intense, conveying seriousness through vocal depth. This clear, robust sound ensures distinct separation from other characters, providing a memorable auditory identity for the ferryman’s companion."
+}

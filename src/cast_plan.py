@@ -35,9 +35,14 @@ import json
 import re
 from pathlib import Path
 
+from src import age_constraints, relationships
+from src.age_constraints import AGE_BAND_RANGES as _AGE_BAND_RANGES
+from src.age_constraints import numeric_age
 from src.casting_llm import ask_cached_async as ask
 
-PLAN_VERSION = 3
+# 4: plans carry verified relationships, explicit age evidence and the
+# age-coherence verdict, and their fingerprint binds relationships.json
+PLAN_VERSION = 4
 PLAN_NAME = "cast_plan.json"
 # Sidecar that binds a derived artifact (voices.json, kokoro_voices.json) to
 # the cast-plan fingerprint it was produced against, WITHOUT adding keys to
@@ -153,7 +158,7 @@ def _prioritized_bio(raw: str) -> str:
     return raw[:MAX_BIO_CHARS]
 
 
-def cast_input(characters: dict, contexts: dict[str, str]) -> list[dict]:
+def cast_input(characters: dict, contexts: dict[str, str], stated: dict | None = None) -> list[dict]:
     rows: list[dict] = []
     for char_id, info in characters.items():
         context = _prioritized_context((contexts.get(char_id) or "").strip())
@@ -167,6 +172,7 @@ def cast_input(characters: dict, contexts: dict[str, str]) -> list[dict]:
                 "context": context,
                 "profile": profile,
                 "evidence": evidence,
+                "stated_voice": (stated or {}).get(char_id, []),
             }
         )
     return rows
@@ -188,16 +194,45 @@ def _load_contexts(project: Path, characters: dict) -> dict[str, str]:
 
 # ##################################################################
 # fingerprint
-def plan_fingerprint(characters: dict, contexts: dict[str, str], story_context: str = "") -> dict:
-    """Full inputs fingerprint persisted with the plan (stale-cache key)."""
-    return {
+def plan_fingerprint(
+    characters: dict, contexts: dict[str, str], story_context: str = "",
+    relations: dict | None = None, stated: dict | None = None,
+) -> dict:
+    """Full inputs fingerprint persisted with the plan (stale-cache key).
+
+    ``relations`` is the book's relationships document: a changed edge or
+    explicit age changes the fingerprint, so the plan is rebuilt.
+    ``stated`` is the speaking-voice evidence governing this book (its own text
+    or inherited through the series biography). It is bound only when present,
+    so a book with no stated voices keeps its existing fingerprint.
+    """
+    fingerprint = {
         "plan_version": PLAN_VERSION,
         "characters_sha256": characters_digest(characters),
         "story_sha256": _sha(story_context),
+        "relationships_sha256": relationships.digest(relations or relationships.empty()),
         "context_sha256": {
             char_id: _sha(text) for char_id, text in sorted(contexts.items()) if text
         },
     }
+    if stated:
+        fingerprint["stated_voice_sha256"] = _sha(json.dumps(stated, sort_keys=True, ensure_ascii=False))
+    return fingerprint
+
+
+# ##################################################################
+# stated voices
+# explicit speaking-voice evidence per character for this book: its own
+# verified text first, else the latest earlier series book (never a later one)
+def stated_voices(project: Path, characters: dict) -> dict[str, list[dict]]:
+    from src.series_bio import stated_voice_map
+
+    return stated_voice_map(project, characters)
+
+
+def _stated_line(item: dict) -> str:
+    where = ", ".join(str(item[k]) for k in ("book", "chapter") if item.get(k))
+    return f"\u201c{item['quote']}\u201d ({where})"
 
 
 # ##################################################################
@@ -209,11 +244,41 @@ def _cast_block(rows: list[dict]) -> str:
         if row["context"]:
             segment.append(f"IMPORTER CONTEXT (verbatim, highest authority):\n{row['context']}")
         segment.append(f"BIO:\n{row['bio'] or '(none)'}")
+        if row.get("stated_voice"):
+            segment.append(
+                "STATED VOICE (quoted from the book text; outranks every inferred trait):\n"
+                + "\n".join(_stated_line(item) for item in row["stated_voice"])
+            )
         parts.append("\n".join(segment))
     return "\n\n".join(parts)
 
 
-def build_prompt(rows: list[dict], story_context: str) -> str:
+def _relations_block(edges: list[dict], explicit: dict[str, list[dict]], document: dict) -> str:
+    """Verified relationships and explicit ages, quoted, for the plan prompt.
+
+    Empty when the book has neither, so a cast without relationships keeps
+    exactly its previous prompt.
+    """
+    lines: list[str] = []
+    sources = document.get("edges", [])
+    for edge in edges:
+        quotes = sources[edge["evidence_ref"]].get("evidence", []) if edge.get("evidence_ref") is not None else []
+        quote = f' — "{quotes[0]["quote"]}"' if quotes else ""
+        lines.append(f"- {edge['a']} {edge['rel']} {edge['b']}{quote}")
+    for char_id, items in sorted(explicit.items()):
+        for item in items:
+            scope = "earlier book" if item["earlier"] else "this book"
+            lines.append(f'- {char_id} stated age ({scope}): "{item.get("quote")}"')
+    if not lines:
+        return ""
+    return (
+        "\nRELATIONSHIPS AND STATED AGES (verified quotes from the text; ages MUST be consistent with them — "
+        "a parent is 14 to 60 years older than their child, a grandparent at least 30 years older, siblings "
+        "within 20 years of each other, spouses within 30):\n" + "\n".join(lines) + "\n"
+    )
+
+
+def build_prompt(rows: list[dict], story_context: str, relations_text: str = "") -> str:
     story = (story_context or "").strip()
     if len(story) > 4000:
         story = story[:4000]
@@ -222,7 +287,7 @@ def build_prompt(rows: list[dict], story_context: str) -> str:
 
 STORY CONTEXT (whole-book premise, shared by everyone):
 {story or "(none supplied)"}
-
+{relations_text}
 CAST (each entry: importer context where supplied, then character bio):
 {cast_text}
 
@@ -292,25 +357,9 @@ def _norm_evidence(value) -> list[dict]:
 
 
 # ##################################################################
-# numeric age
-# a concrete age in the plan's approx_age ("mid 30s", "early 20s", "fifties"),
-# or None when no age can be read from it
-_AGE_BAND_RANGES = {"child": (0, 12), "teen": (13, 19), "young_adult": (20, 34), "adult": (25, 49), "middle_aged": (40, 64), "older": (60, 120)}
-
-
-def numeric_age(approx_age: str | None) -> int | None:
-    if not approx_age:
-        return None
-    text = approx_age.lower()
-    numbers = [int(n) for n in re.findall(r"\d{1,3}", text) if 0 < int(n) <= 110]
-    if numbers:
-        return max(numbers)
-    for word, decade in (("twenties", 25), ("thirties", 35), ("forties", 45), ("fifties", 55), ("sixties", 65), ("seventies", 75), ("eighties", 85), ("nineties", 95)):
-        if word in text:
-            return decade
-    return None
-
-
+# age bands
+# numeric_age and the band ranges live in src.age_constraints (one table for
+# the plan, the age validator and the acoustic description check)
 def age_band_for_age(age: int) -> str:
     for band, (low, high) in _AGE_BAND_RANGES.items():
         if low <= age <= high:
@@ -554,6 +603,11 @@ def validate_plan(plan: dict) -> list[str]:
             problems.append(f"{char_id} has invalid gender/age_band")
         if entry["vocal_size"] not in VOCAL_SIZES:
             problems.append(f"{char_id} has invalid vocal_size")
+    # hand-edited or inherited plans are held to the same age coherence
+    for violation in age_constraints.hard(
+        age_constraints.check(characters, plan.get("relationships", []), plan.get("age_evidence", {}))
+    ):
+        problems.append(f"age incoherent: {violation.message}")
     for char_id in NARRATOR_IDS:
         entry = characters.get(char_id)
         if entry is None:
@@ -588,7 +642,10 @@ def plan_is_stale(project: Path, characters: dict, contexts: dict[str, str] | No
     if contexts is None:
         contexts = _load_contexts(project, characters)
     story = source_story_context(project) or str(plan.get("story_context") or "")
-    return plan.get("fingerprint") != plan_fingerprint(characters, contexts, story)
+    return plan.get("fingerprint") != plan_fingerprint(
+        characters, contexts, story,
+        relationships.load(project), stated_voices(project, characters),
+    )
 
 
 # ##################################################################
@@ -599,6 +656,35 @@ def plan_is_stale(project: Path, characters: dict, contexts: dict[str, str] | No
 # so a description check can never reject the configured narrator over a profile
 # the model made up.
 NARRATOR_IDS = ("narrator",)
+
+
+# ##################################################################
+# stated voice precedence
+# explicit textual speaking-voice evidence outranks the model's inferred
+# demographics: it is copied verbatim into the plan row (deterministically,
+# not via the model), and a vocal size that contradicts the stated register is
+# corrected to it. Descriptions are then checked against the stated register.
+def apply_stated_voice(plan: dict, stated: dict[str, list[dict]]) -> dict:
+    from src.voice_evidence import HIGH, LOW, stated_register
+
+    for char_id, items in sorted(stated.items()):
+        entry = plan.get("characters", {}).get(char_id)
+        if entry is None or char_id in NARRATOR_IDS or not items:
+            continue
+        entry["stated_voice"] = [
+            {key: item[key] for key in ("aspect", "quote", "book", "chapter", "fact") if item.get(key)}
+            for item in items
+        ]
+        target = stated_register(items)
+        if target is not None:
+            register = target[0]
+            wanted = {LOW: ("rich",), HIGH: ("light", "medium")}[register]
+            if entry.get("vocal_size") not in wanted:
+                print(f"  cast plan {char_id}: vocal_size {entry.get('vocal_size')!r} contradicts stated {register} voice; following the text")
+                entry["vocal_size"] = wanted[0]
+        facts = [{"fact": f"stated in the text: {item['quote']}"[:300], "source": "bio"} for item in items]
+        entry["evidence"] = (facts + [e for e in entry.get("evidence", []) if e not in facts])[:12]
+    return plan
 
 
 def apply_narrator_profile(plan: dict) -> dict:
@@ -618,6 +704,8 @@ def apply_narrator_profile(plan: dict) -> dict:
         entry["evidence"] = [
             {"fact": "narrator voice is configured, not inferred from the story", "source": "setting"}
         ]
+        # story text about a character's voice never recasts the reading voice
+        entry.pop("stated_voice", None)
         # the narrator is never a cohort member: an accent cohort would otherwise
         # overwrite the reading voice's neutral profile
     for cohort in plan.get("cohorts", []):
@@ -656,6 +744,7 @@ async def build_cast_plan(
     if characters is None:
         characters = json.loads(characters_path.read_text(encoding="utf-8"))
     contexts = _load_contexts(project, characters)
+    stated = stated_voices(project, characters)
     if not story_context:
         story_context = source_story_context(project)
         previous = project / PLAN_NAME
@@ -665,7 +754,12 @@ async def build_cast_plan(
     # JSON answer is asked for again at the next budget tier rather than only
     # reporting an error. The tiers are real requests; an identical prompt at
     # a given tier replays its recorded response.
-    prompt = build_prompt(cast_input(characters, contexts), story_context)
+    relations = relationships.load(project)
+    edges = relationships.plan_edges(relations, set(characters))
+    explicit = age_constraints.explicit_age_constraints(relations.get("evidence", {}), relations.get("book") or project.name)
+    prompt = build_prompt(
+        cast_input(characters, contexts, stated), story_context, _relations_block(edges, explicit, relations)
+    )
     if len(prompt) > MAX_PROMPT_CHARS:
         raise ValueError(
             f"cast plan prompt {len(prompt)} chars exceeds bound {MAX_PROMPT_CHARS}; "
@@ -680,23 +774,144 @@ async def build_cast_plan(
     )).strip()
     raw = parse_plan(raw_text)
     known = set(characters)
-    plan = normalize_plan(raw, known, cast_input(characters, contexts))
+    plan = normalize_plan(raw, known, cast_input(characters, contexts, stated))
+    apply_stated_voice(plan, stated)
     apply_narrator_profile(plan)
     resolve_cohort_accents(plan)
+    plan["relationships"] = edges
+    plan["age_evidence"] = explicit
+    plan["age_constraints"] = await enforce_age_coherence(plan, cache_root)
     problems = validate_plan(plan)
     if problems:
         raise ValueError("cast plan validation failed: " + "; ".join(problems))
     document = {
-        "fingerprint": plan_fingerprint(characters, contexts, story_context),
+        "fingerprint": plan_fingerprint(characters, contexts, story_context, relations, stated),
         "story_context": story_context,
         "prompt_chars": len(prompt),
         "characters": plan["characters"],
         "cohorts": plan["cohorts"],
+        "relationships": plan["relationships"],
+        "age_evidence": plan["age_evidence"],
+        "age_constraints": plan["age_constraints"],
     }
     (project / PLAN_NAME).write_text(
         json.dumps(document, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     return document
+
+
+# ##################################################################
+# age coherence
+# deterministic check of planned ages against verified relationships and
+# explicit age evidence; ONE bounded re-ask for the violating ids, then fail
+# closed. Nothing is clamped: a clamped age is a guess.
+AGE_REPAIR_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "characters": {
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {
+                    "age_band": {"type": "string", "enum": [band for band in AGE_BANDS if band != "unknown"]},
+                    "approx_age": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["age_band", "approx_age", "reason"],
+            },
+        }
+    },
+    "required": ["characters"],
+}
+
+
+def age_repair_prompt(plan: dict, targets: list[str], violations: list) -> str:
+    characters = plan["characters"]
+    involved = sorted({i for v in violations for i in v.ids} | set(targets))
+    rows: list[str] = []
+    for char_id in involved:
+        entry = characters.get(char_id)
+        if entry is None:
+            items = plan.get("age_evidence", {}).get(char_id, [])
+            stated = "; ".join(f'"{item.get("quote")}"' for item in items) or "no age stated"
+            rows.append(f"- {char_id} (not in the cast): stated age {stated}")
+            continue
+        facts = "; ".join(f"{e['fact']} [{e['source']}]" for e in entry.get("evidence", [])[:8]) or "none"
+        rows.append(f"- {char_id}: age_band {entry['age_band']}, approx_age {entry['approx_age'] or 'none'}; evidence: {facts}")
+    edges = "\n".join(f"- {e['a']} {e['rel']} {e['b']}" for e in plan.get("relationships", [])
+                      if e["a"] in involved or e["b"] in involved) or "- (none)"
+    problems = "\n".join(f"- {v.message}" for v in violations)
+    wanted = ", ".join(targets)
+    return f"""You are re-checking ages in an audiobook casting plan. The planned ages below break the verified relationships or stated ages from the text.
+
+PROBLEMS (each gives the feasible age range that would satisfy the evidence):
+{problems}
+
+VERIFIED RELATIONSHIPS:
+{edges}
+
+PEOPLE INVOLVED (current plan and the evidence behind it):
+{chr(10).join(rows)}
+
+Re-decide "age_band" (child | teen | young_adult | adult | middle_aged | older) and "approx_age" (short, e.g. "mid 40s") for ONLY these ids: {wanted}.
+Use the relationships, the ages of their relatives, the stated ages and each id's own evidence. Explicit stated ages from the text outrank inferred ones. Give a one-sentence "reason" for each.
+
+Output ONLY valid JSON: {{"characters": {{"<id>": {{"age_band": "...", "approx_age": "...", "reason": "..."}}}}}}"""
+
+
+def _apply_age_answer(plan: dict, targets: list[str], answer: dict) -> list[dict]:
+    # a malformed answer repairs nothing, so the re-check that follows fails closed
+    rows = answer.get("characters") if isinstance(answer, dict) else None
+    rows = rows if isinstance(rows, dict) else {}
+    repairs: list[dict] = []
+    for char_id in targets:
+        row = rows.get(char_id)
+        if not isinstance(row, dict):
+            continue
+        entry = plan["characters"][char_id]
+        before = {"age_band": entry["age_band"], "approx_age": entry["approx_age"]}
+        age_band = _norm_choice(row.get("age_band"), AGE_BANDS, entry["age_band"])
+        approx_age = (str(row["approx_age"]).strip()[:40] or None) if row.get("approx_age") else None
+        conflict = band_conflict(age_band, approx_age)
+        if conflict:
+            age_band = age_band_for_age(conflict)
+        entry["age_band"], entry["approx_age"] = age_band, approx_age
+        after = {"age_band": age_band, "approx_age": approx_age}
+        if after != before:
+            repairs.append({"id": char_id, "before": before, "after": after, "reason": str(row.get("reason") or "")[:300]})
+    return repairs
+
+
+async def enforce_age_coherence(plan: dict, cache_root: Path | str | None = None) -> dict:
+    """Check, re-ask once for the violating ids, re-check; raise on what remains."""
+    characters, edges, explicit = plan["characters"], plan.get("relationships", []), plan.get("age_evidence", {})
+    violations = age_constraints.check(characters, edges, explicit)
+    hard = age_constraints.hard(violations)
+    checked = len(edges) + sum(len(items) for items in explicit.values())
+    verdict = {"policy_version": age_constraints.POLICY_VERSION, "status": "ok", "checked": checked, "repairs": [], "soft": []}
+    if hard:
+        targets = age_constraints.reask_targets(characters, hard, explicit)
+        if not targets:
+            raise ValueError("cast plan age incoherent: " + "; ".join(v.message for v in hard))
+        print(f"  cast plan ages incoherent for {targets}; re-asking once: " + "; ".join(v.message for v in hard))
+        answer_text = (await ask(
+            age_repair_prompt(plan, targets, hard),
+            temperature=0.2,
+            max_tokens=2048,
+            root=cache_root,
+            response_schema=AGE_REPAIR_SCHEMA if cache_root is None else None,
+        )).strip()
+        repairs = _apply_age_answer(plan, targets, parse_plan(answer_text))
+        for repair in repairs:
+            repair["violations"] = [v.message for v in hard if repair["id"] in v.ids]
+        violations = age_constraints.check(characters, edges, explicit)
+        remaining = age_constraints.hard(violations)
+        if remaining:
+            raise ValueError("cast plan age incoherent: " + "; ".join(v.message for v in remaining))
+        verdict["status"] = "repaired"
+        verdict["repairs"] = repairs
+    verdict["soft"] = [v.message for v in violations if v.soft]
+    return verdict
 
 
 def build_cast_plan_sync(project: Path, characters: dict | None = None, story_context: str = "", cache_root: Path | str | None = None) -> dict:
@@ -732,7 +947,11 @@ def source_story_context(project: Path) -> str:
 
 
 def plan_content_digest(plan: dict) -> str:
-    return _sha(json.dumps({"characters": plan["characters"], "cohorts": plan.get("cohorts", [])}, sort_keys=True))
+    body = {"characters": plan["characters"], "cohorts": plan.get("cohorts", [])}
+    for key in ("relationships", "age_evidence", "age_constraints"):
+        if key in plan:
+            body[key] = plan[key]
+    return _sha(json.dumps(body, sort_keys=True))
 
 
 def artifact_matches_plan(project: Path, name: str, plan: dict) -> bool:
@@ -778,4 +997,13 @@ def profile_block(plan: dict, char_id: str) -> str:
     facts = [e["fact"] for e in entry["evidence"]][:6]
     if facts:
         lines.append("Established facts: " + "; ".join(facts))
+    relations = age_constraints.relation_lines(
+        plan["characters"], plan.get("relationships", []), char_id, plan.get("age_evidence")
+    )
+    if relations:
+        lines.append("Relations: " + "; ".join(relations))
+    stated = entry.get("stated_voice") or []
+    if stated:
+        lines.append("Stated voice (from text): the book itself says how this character speaks; this outranks every inferred trait above:")
+        lines += [f"- {_stated_line(item)}" for item in stated]
     return "\n".join(lines)

@@ -274,13 +274,21 @@ def expectation_from_audio(
     audio_dir = Path(audio_dir)
     if not audio_dir.is_dir():
         raise ValueError(f"audio directory not found: {audio_dir}")
-    chapter_files = sorted(f for f in audio_dir.glob("*.wav") if not f.stem.endswith(".announce") and f.stem != "chime")
+    chapter_files = sorted(
+        f
+        for f in audio_dir.glob("*.wav")
+        if not f.stem.endswith(".announce") and f.stem not in {"chime", "stinger"}
+    )
     if max_chapters > 0:
         chapter_files = chapter_files[:max_chapters]
     if not chapter_files:
         raise ValueError(f"no chapter audio files in {audio_dir}")
 
-    chime_path = audio_dir / "chime.wav"
+    # the per-chapter marker is stinger.wav when present, else chime.wav —
+    # mirroring m4b_assemble.marker_path so verify reproduces the real timeline.
+    chime_path = audio_dir / "stinger.wav"
+    if not chime_path.is_file():
+        chime_path = audio_dir / "chime.wav"
     chime_seconds = _audio_seconds(chime_path, timeout=timeout) if chime_path.is_file() else None
     markers: list[dict[str, Any]] = []
     current = 0.0

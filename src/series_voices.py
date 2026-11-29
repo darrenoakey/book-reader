@@ -225,12 +225,23 @@ def series_parent(project: Path) -> Path | None:
 # the parent's character ids and names, offered to this book's character
 # analysis so the same person keeps the same id (and therefore voice)
 def established_identities(project: Path) -> str:
+    return ", ".join(f"{cid} ({name})" for cid, name in established_cast(project).items())
+
+
+# ##################################################################
+# established cast
+# the parent's {char_id: display name} (narrator excluded), the same identity
+# set established_identities offers to character analysis
+def established_cast(project: Path) -> dict[str, str]:
     parent = series_parent(project)
     if parent is None:
-        return ""
+        return {}
     characters = _load(parent / "characters.json") if (parent / "characters.json").is_file() else {}
-    rows = [f"{cid} ({info.get('name', cid)})" for cid, info in sorted(characters.items()) if isinstance(info, dict) and cid != "narrator"]
-    return ", ".join(rows)
+    return {
+        cid: str(info.get("name", cid))
+        for cid, info in sorted(characters.items())
+        if isinstance(info, dict) and cid != "narrator"
+    }
 
 
 def _require_parent_cast(parent: Path) -> None:
@@ -265,7 +276,7 @@ def inherited_descriptions(project: Path, characters: dict, plan: dict | None) -
             # consulted this parent, so the inherited clip would be stale art
             continue
         profile = profiles.get(char_id)
-        problems = description_violations(entry["description"], profile) if profile else []
+        problems = description_violations(entry["description"], profile or {})
         if problems:
             rejected[char_id] = problems
             continue
@@ -315,6 +326,7 @@ __all__ = [
     "REGISTRY_FILE",
     "SERIES_FILE",
     "copy_parent_reference",
+    "established_cast",
     "established_identities",
     "inherited_descriptions",
     "latest_series_version",

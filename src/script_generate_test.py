@@ -140,17 +140,17 @@ def test_fingerprint_changes_with_inputs() -> None:
     base = script_fingerprint("text", "T", ["narrator", "a"])
     assert base == script_fingerprint("text", "T", ["a", "narrator"])
     assert base != script_fingerprint("text2", "T", ["narrator", "a"])
-    assert base == script_fingerprint("text", "T", ["narrator"])
+    assert base != script_fingerprint("text", "T", ["narrator"])
     assert base != script_fingerprint("text", "T", ["narrator", "a"], True)
 
 
 # ##################################################################
-# test roster expansion preserves script cache key
-# later cast growth cannot regenerate a chapter and change cached piece indices.
-def test_fingerprint_ignores_growing_roster() -> None:
+# test roster expansion invalidates script cache key
+# cast growth changes the eligible speaker set.
+def test_fingerprint_tracks_growing_roster() -> None:
     initial = script_fingerprint("same prose", "Part", ["narrator", "ren"])
     expanded = script_fingerprint("same prose", "Part", ["narrator", "ren", "new_character"])
-    assert initial == expanded
+    assert initial != expanded
 
 
 def test_strict_parse_rejects_partial_output() -> None:
@@ -220,3 +220,39 @@ def test_heading_is_prepended_only_when_the_source_lacks_it() -> None:
         assert [next(iter(line.values())) for line in lines] == ["Chapter 1", "Drummer, beat, and piper, blow."]
     finally:
         sg.classify_spans = original
+
+
+def test_fingerprint_tracks_cast_names_aliases_and_engine() -> None:
+    ids = ["narrator", "t_gellan_2"]
+    names = {"t_gellan_2": "T'gellan"}
+    engine = {"engine": "scriptor", "model": "scriptor:v5"}
+    base = script_fingerprint("text", "title", ids, names=names, engine=engine)
+    assert base == script_fingerprint("text", "title", list(reversed(ids)), names=dict(names), engine=dict(engine))
+    assert base != script_fingerprint("text", "title", ids, names={"t_gellan_2": "Other"}, engine=engine)
+    assert base != script_fingerprint("text", "title", ids, names=names, engine={"engine": "scriptor", "model": "v6"})
+    assert base != script_fingerprint("text", "title", ids, names=names, aliases={"Teg": "t_gellan_2"}, engine=engine)
+
+
+def test_cast_names_and_aliases_reach_shortlist(tmp_path: Path) -> None:
+    from src.script_generate import load_character_names
+    from src.scriptor_attribution import characters_for, select_characters
+
+    (tmp_path / "characters.json").write_text(json.dumps({"t_gellan_2": {"name": "T'gellan", "aliases": ["Dragon Rider"]}}))
+    ids = ["narrator", "t_gellan_2"]
+    names, aliases = load_character_names(tmp_path, ids)
+    cast = characters_for(ids, names, aliases)
+    assert [c.id for c in select_characters(cast, "T’GELLAN spoke.", [])] == ["t_gellan_2"]
+    assert [c.id for c in select_characters(cast, "The dragon rider spoke.", [])] == ["t_gellan_2"]
+
+
+def test_configured_scriptor_model_changes_fingerprint(tmp_path: Path) -> None:
+    from src.hourly_spans import attribution_label
+
+    config = tmp_path / "config.toml"
+    config.write_text('[scriptor]\nenabled = true\nmodel = "scriptor:v5"\n')
+    first = attribution_label(path=config)
+    config.write_text('[scriptor]\nenabled = true\nmodel = "scriptor:v6"\n')
+    second = attribution_label(path=config)
+    assert script_fingerprint("text", "title", ["narrator"], engine=first) != script_fingerprint(
+        "text", "title", ["narrator"], engine=second
+    )

@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "router": {
+    "primary": {
+      "url": "http://10.0.0.42:11434",
+      "ping_host": "10.0.0.42",
+      "model": "qwen3.6:35b-a3b",
+      "style": "ollama",
+      "num_ctx": 32768,
+      "think": false,
+      "expected_identity": null
+    },
+    "backup": {
+      "url": "http://127.0.0.1:11434",
+      "ping_host": "127.0.0.1",
+      "model": "qwen3:8b",
+      "style": "ollama",
+      "num_ctx": 40960,
+      "think": false,
+      "expected_identity": null
+    }
+  },
+  "routes_used": [
+    "qwen3.6:35b-a3b"
+  ],
+  "request": {
+    "prompt": "You are re-checking ages in an audiobook casting plan. The planned ages below break the verified relationships or stated ages from the text.\n\nPROBLEMS (each gives the feasible age range that would satisfy the evidence):\n- wren_mother approx 80 violates parent_of wren (13-15): feasible 27-75\n\nVERIFIED RELATIONSHIPS:\n- wren_mother parent_of wren\n\nPEOPLE INVOLVED (current plan and the evidence behind it):\n- wren: age_band teen, approx_age early teens; evidence: not yet fifteen years old [bio]\n- wren_mother: age_band older, approx_age 80; evidence: none\n\nRe-decide \"age_band\" (child | teen | young_adult | adult | middle_aged | older) and \"approx_age\" (short, e.g. \"mid 40s\") for ONLY these ids: wren_mother.\nUse the relationships, the ages of their relatives, the stated ages and each id's own evidence. Explicit stated ages from the text outrank inferred ones. Give a one-sentence \"reason\" for each.\n\nOutput ONLY valid JSON: {\"characters\": {\"<id>\": {\"age_band\": \"...\", \"approx_age\": \"...\", \"reason\": \"...\"}}}",
+    "temperature": 0.2,
+    "max_tokens": 2048
+  },
+  "response": "{\n  \"characters\": {\n    \"wren_mother\": {\n      \"age_band\": \"adult\",\n      \"approx_age\": \"mid 40s\",\n      \"reason\": \"To satisfy the parent_of relationship with Wren (who is under 15), the mother must be between 27 and 75 years old, making 'adult' a more plausible age band than 'older' given the specific constraint that she cannot be older than 75.\"\n    }\n  }\n}"
+}

@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "router": {
+    "primary": {
+      "url": "http://10.0.0.42:11434",
+      "ping_host": "10.0.0.42",
+      "model": "qwen3.6:35b-a3b",
+      "style": "ollama",
+      "num_ctx": 32768,
+      "think": false,
+      "expected_identity": null
+    },
+    "backup": {
+      "url": "http://127.0.0.1:11434",
+      "ping_host": "127.0.0.1",
+      "model": "qwen3:8b",
+      "style": "ollama",
+      "num_ctx": 40960,
+      "think": false,
+      "expected_identity": null
+    }
+  },
+  "routes_used": [
+    "qwen3.6:35b-a3b"
+  ],
+  "request": {
+    "prompt": "Based on this book's title, author, and sample text, describe the ideal narrator.\n\nBook: \"Ferry Tales\" by A. Writer\n\nSample text:\nCorvin Ashby pushed open the door of the ferry house and shook the rain from his coat. He was a tall man of about forty with a close-cut grey beard.\n\n\"The river's up again,\" Corvin said. \"We'll not cross tonight.\"\n\nMira Holt looked up from the ledger, a slight woman in her thirties with ink on her fingers. \"Then we wait,\" she said. \"I'll put the kettle on.\"\n\n\"Wait, then,\" said Corvin, and sat heavily by the fire.\n\n\nThe narrator should have:\n- Clarity and authority as a foundation\n- A tone that matches the book's mood and genre\n- Subtle personality influenced by what we know about the author or story\n\nReturn ONLY valid JSON:\n{\n  \"name\": \"Narrator\",\n  \"bio\": \"A detailed description of the narrator's voice, tone, and personality for this specific book\"\n}",
+    "temperature": 0.2,
+    "max_tokens": 4096
+  },
+  "response": "{\n  \"name\": \"Narrator\",\n  \"bio\": \"The ideal narrator is a grounded, observant storyteller with a dry, understated wit, reminiscent of a seasoned local who has seen many seasons pass. The voice should be crisp and authoritative, avoiding florid adjectives in favor of precise, tactile details (like 'ink on her fingers' or 'shook the rain'). The tone is calm and atmospheric, mirroring the quiet tension of the storm outside and the unspoken history between Corvin and Mira. It feels like a tale told by a fireside companion—reliable, slightly weary, but deeply attentive to the small rituals of survival and human connection.\"\n}"
+}

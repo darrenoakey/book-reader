@@ -15,7 +15,14 @@ from pathlib import Path
 import pytest
 
 from src import media_tools
-from src.media_tools import MediaToolMissing, child_path, describe, ffmpeg, ffprobe, resolve
+from src.media_tools import (
+    MediaToolMissing,
+    child_path,
+    describe,
+    ffmpeg,
+    ffprobe,
+    resolve,
+)
 
 MINIMAL_PATHS = ("/usr/bin:/bin", "/nonexistent")
 

@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "router": {
+    "primary": {
+      "url": "http://10.0.0.42:11434",
+      "ping_host": "10.0.0.42",
+      "model": "qwen3.6:35b-a3b",
+      "style": "ollama",
+      "num_ctx": 32768,
+      "think": false,
+      "expected_identity": null
+    },
+    "backup": {
+      "url": "http://127.0.0.1:11434",
+      "ping_host": "127.0.0.1",
+      "model": "qwen3:8b",
+      "style": "ollama",
+      "num_ctx": 40960,
+      "think": false,
+      "expected_identity": null
+    }
+  },
+  "routes_used": [
+    "qwen3.6:35b-a3b"
+  ],
+  "request": {
+    "prompt": "A passage from a novel follows. Decide whether it is a poem or song written in verse — lines of poetry, a ballad, a rhyme, or words a character sings or recites aloud — as opposed to ordinary spoken dialogue between characters or plain narration. Verse (short rhythmic lines, stanzas, rhyme) counts as a song even if the passage does not say who sings it. A back-and-forth of quoted speech is NOT a song.\n\nPassage:\nThe little queen all golden\nFlew hissing at the sea.\nTo stop each wave\nHer clutch to save\nShe ventured bravely.\n\nReply with a single JSON object and nothing else: {\"is_song\": true|false, \"title\": \"<short title>\", \"singer\": \"<character who performs it, or narrator>\", \"style\": \"<genre, voice, instrument, tempo>\"}. Valid singer ids include: narrator, menolly.",
+    "temperature": 0.2,
+    "max_tokens": 200
+  },
+  "response": "{\"is_song\": true, \"title\": \"The Little Queen's Flight\", \"singer\": \"narrator\", \"style\": \"rhyming verse\"}"
+}

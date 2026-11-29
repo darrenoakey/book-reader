@@ -38,6 +38,7 @@ def test_select_tests() -> None:
         "src/noveliser_import_test.py::test_cli_import_only",
         "src/pipeline_test.py",
         "src/noveliser_import_test.py",
+        "src/pronunciation_test.py",
         "src/step_runner_test.py",
     )
     assert "src/movie_images_test.py" not in entry
@@ -62,7 +63,9 @@ def test_select_tests() -> None:
     assert select_tests(["src/hour_continue.py", "src/hour_continue_test.py"]) == ("src/hour_continue_test.py",)
     assert select_tests(["src/audio_synth.py", "src/audio_synth_test.py"]) == (
         "src/audio_synth_test.py",
+        "src/audio_synth_song_test.py",
         "src/data_recovery_test.py",
+        "src/pronunciation_test.py",
     )
     assert select_tests(["src/arbiter_tts.py", "src/arbiter_tts_test.py"]) == (
         "src/arbiter_tts_test.py",

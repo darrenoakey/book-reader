@@ -2,7 +2,9 @@ import json
 import re
 from pathlib import Path
 
+from src.age_constraints import AGE_BAND_RANGES
 from src.casting_llm import ask_cached_async
+from src.voice_evidence import register_violations
 
 SYSTEM_PROMPT = """You convert character biographies into terse acoustic voice descriptions for the qwen3-tts voice-design model.
 
@@ -79,14 +81,62 @@ _OPPOSITE_FORMS = {
 # such as 'distinct from French-accented characters' cannot recolor an American.
 def self_description(description: str) -> str:
     parts = []
-    marker = re.compile(r"\b(?:that\s+distinguish\w*|distinguish\w*|differentiat\w*|distinct(?:ly)?\s+from|different\s+from|contrasts?\s+with|in contrast|unlike|rather than|compared (?:with|to)|without|avoid(?:ing)?|not)\b", re.IGNORECASE)
+    marker = re.compile(r"\b(?:that\s+distinguish\w*|distinguish\w*|differentiat\w*|distinct(?:ive(?:ness)?|ly)?\s+from|different\s+from|contrasts?\s+with|in contrast|unlike|rather than|compared (?:with|to)|without|avoid(?:ing)?|not)\b", re.IGNORECASE)
     for sentence in re.split(r"(?<=[.!?])\s+", description.strip()):
         match = marker.search(sentence)
         if match:
             sentence = sentence[:match.start()].rstrip(" ,;:-")
+        clauses = re.split(r"\s*,\s*but\s+|\s*;\s*", sentence, flags=re.IGNORECASE)
+        kept = []
+        for clause in clauses:
+            if re.search(r"\b(?:when|while|during)\b", clause, re.IGNORECASE) and re.search(
+                r"\b(?:sing\w*|perform\w*|music\w*)\b", clause, re.IGNORECASE
+            ):
+                # Preserve an independent spoken clause before a mode adjunct.
+                if not re.search(r"\b(?:sing\w*|perform\w*|music\w*)\b", re.split(
+                    r"\b(?:when|while|during)\b", clause, maxsplit=1, flags=re.IGNORECASE
+                )[0], re.IGNORECASE):
+                    prefix = re.split(r"\b(?:when|while|during)\b", clause, maxsplit=1, flags=re.IGNORECASE)[0]
+                    if prefix.strip(" ,;:-"):
+                        kept.append(prefix.strip(" ,;:-"))
+                continue
+            kept.append(clause)
+        sentence = "; ".join(kept).strip(" ,;:-")
         if sentence:
             parts.append(sentence if sentence[-1] in ".!?" else sentence + ".")
     return " ".join(parts)
+
+
+_MUSICAL_HARD = re.compile(
+    r"\b(?:over-singing|sing-song|singsong|singer['’]s|singing|sings|sing|sung|"
+    r"melodic|melodious|musical(?:ly|ity)?|lyrical|chant(?:ing|ed)?|croon\w*|tuneful|"
+    r"warbl\w*|operatic|vibrato|harmon(?:y|ious)|true tone|musical tones?)\b", re.IGNORECASE
+)
+# "poetic cadence" / "rhythmic cadence" describe SPEECH rhythm, not sung delivery, so they are
+# NOT banned; only genuine sung/melodic terms above flag a description as musical delivery.
+
+
+def musical_delivery_terms(text: str) -> list[str]:
+    terms = [match.group().lower() for match in _MUSICAL_HARD.finditer(text)]
+    for clause in re.split(r"[.,;:!?]|\b(?:but|when|while)\b", text, flags=re.IGNORECASE):
+        if not re.search(r"\b(?:accent|dialect|coastal|regional|upbringing)\b", clause, re.IGNORECASE):
+            terms.extend(match.group().lower() for match in re.finditer(r"\b(?:lilt|lilting)\b", clause, re.IGNORECASE))
+    return list(dict.fromkeys(terms))
+
+
+# Deterministic last-resort sanitizer: drop any clause that carries a sung-delivery term so a
+# description always reduces to plain spoken qualities. Used after the one bounded model repair so
+# the pipeline never fails closed just because the model re-emitted a sung word. Keeps every clause
+# that has no sung term (gender, age, accent, pitch, pace, warmth, etc.) verbatim.
+def strip_musical_delivery(description: str) -> str:
+    kept: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s+", description.strip()):
+        clauses = re.split(r"\s*,\s*|\s*;\s*|\s+and\s+|\s+with\s+", sentence, flags=re.IGNORECASE)
+        survivors = [c.strip(" ,;:-") for c in clauses if c.strip(" ,;:-") and not musical_delivery_terms(c)]
+        rebuilt = ", ".join(survivors).strip(" ,;:-")
+        if rebuilt:
+            kept.append(rebuilt if rebuilt[-1] in ".!?" else rebuilt + ".")
+    return " ".join(kept)
 
 
 _DECADES = {"twenties": 20, "thirties": 30, "forties": 40, "fifties": 50, "sixties": 60, "seventies": 70, "eighties": 80, "nineties": 90}
@@ -95,6 +145,10 @@ _DECADES = {"twenties": 20, "thirties": 30, "forties": 40, "fifties": 50, "sixti
 def description_violations(description: str, profile: dict) -> list[str]:
     problems: list[str] = []
     text = self_description(description).lower()
+    terms = musical_delivery_terms(text)
+    if terms:
+        problems.append("description specifies musical/sung delivery: " + ", ".join(terms)
+                        + "; a spoken reference clip must be plain conversational speech")
     gender = profile.get("gender")
     if gender in ("male", "female"):
         stated = any(_mentions(text, w) for w in _GENDER_POSITIVE[gender])
@@ -111,7 +165,7 @@ def description_violations(description: str, profile: dict) -> list[str]:
         numeric_ages += [_DECADES[word] for word in re.findall(r"\b(" + "|".join(_DECADES) + r")\b", text)]
         # "in her early 20s" is an age too, not just "22 years old" or "twenties"
         numeric_ages += [int(value) for value in re.findall(r"\b(?:age[d]?|about|around|early|mid|late)\s+(\d{1,3})s?\b", text)]
-        ranges = {"child": (0, 12), "teen": (13, 19), "young_adult": (20, 34), "adult": (25, 49), "middle_aged": (40, 64), "older": (60, 120)}
+        ranges = AGE_BAND_RANGES
         numeric_match = any(ranges[age_band][0] <= age <= ranges[age_band][1] for age in numeric_ages) if age_band in ranges else False
         if cues and not any(_mentions(text, cue) for cue in cues) and not numeric_match:
             problems.append(f"description has no '{age_band}' age cue")
@@ -135,6 +189,9 @@ def description_violations(description: str, profile: dict) -> list[str]:
                     if other != needle and any(re.search(rf"\b{re.escape(h)}(?:[- ]accented|(?: English)? accent)\b", text, re.IGNORECASE) for h in other_hints):
                         problems.append(f"description specifies a conflicting {other} accent")
                 break
+    # explicit textual speaking-voice evidence outranks everything inferred:
+    # a description must carry the register the book states for this person
+    problems += register_violations(description, profile.get("stated_voice") or [])
     if profile.get("vocal_size") == "rich":
         if not any(_mentions(text, word) for word in ("deep", "low", "baritone", "bass", "rich", "resonant", "full-bodied")):
             problems.append("description does not carry the rich/resonant vocal size")
@@ -164,12 +221,12 @@ async def _acoustic_for_one(char_id: str, bio: str, profile: dict | None) -> str
 
         prompt += f"\n\nCASTING PLAN PROFILE:\n{profile_block({'characters': {char_id: profile}}, char_id)}"
     acoustic = self_description((await ask_cached_async(prompt)).strip())
-    violations = description_violations(acoustic, profile) if profile else []
+    violations = description_violations(acoustic, profile or {})
     if not violations:
         return acoustic
     repair = prompt + "\n\nPrevious reply:\n" + acoustic + "\n\n" + _repair_prompt(char_id, bio, profile, violations)
     repaired = self_description((await ask_cached_async(repair)).strip())
-    remaining = description_violations(repaired, profile)
+    remaining = description_violations(repaired, profile or {})
     if remaining:
         raise ValueError(f"acoustic description for {char_id} contradicts the plan: {'; '.join(remaining)}")
     return repaired

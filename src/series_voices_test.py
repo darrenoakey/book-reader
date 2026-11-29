@@ -66,7 +66,7 @@ def _write_wav(path: Path) -> None:
 
 PARENT_CAST = {
     "narrator": "A warm measured voice.",
-    "menolly": "Female, teen, light clear musical voice.",
+    "menolly": "Female, teen, light clear speaking voice.",
     "petiron": "Male, older, weathered baritone.",
 }
 
@@ -376,3 +376,14 @@ def test_verify_required_characters() -> None:
     assert verify_required_characters(entry, wider, ["Petiron"]) == ["menolly_local", "narrator", "petiron_local"]
     with pytest.raises(ValueError, match="requires it"):
         verify_required_characters(entry, {"narrator": "Narrator"}, None)
+
+
+def test_inherited_musical_description_is_rejected() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        parent = _make_production(root / "parent", {**PARENT_CAST, "menolly": "Female, teen, melodic voice."})
+        child = root / "child"
+        set_series_parent(child, parent)
+        assert inherited_descriptions(child, {"menolly": {}}, None) == {}
+        report = json.loads((child / "series_voices_report.json").read_text(encoding="utf-8"))
+        assert "musical/sung delivery" in report["designed_fresh_conflicts"]["menolly"][0]

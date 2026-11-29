@@ -133,12 +133,103 @@ def synthesize_chapter(
 
 
 # ##################################################################
+# plan song line
+# a song entry becomes one line whose wav comes from the music cache; on a
+# cache miss it is generated via music_gen. If generation fails (arbiter down,
+# job failure) the lyrics are narrated per line instead and a data issue is
+# recorded — nothing is fabricated, and the chapter still completes.
+def _plan_song_line(
+    *,
+    song: dict,
+    speaker: str,
+    speaker_set: set[str],
+    work_dir: Path,
+    ledger: RecoveryLedger,
+    script_path: Path,
+    chapter_name: str,
+    line_number: int,
+    line_paths: list[Path],
+    line_meta: list[dict],
+    jobs: list[dict],
+    sub_idx: int,
+) -> None:
+    from src import music_gen
+
+    lyrics = song.get("lyrics", "")
+    style = song.get("style", "gentle folk ballad, solo voice")
+    title = song.get("title", "Song")
+    output_dir = script_path.parent.parent
+    sid = song.get("song_id") or music_gen.song_id(style=style, lyrics=lyrics, seed=42001, kind="song")
+
+    wav_path = music_gen.cache_get(output_dir, sid)
+    if wav_path is None:
+        try:
+            target = music_gen.narration_loudness(output_dir)
+            wav_path = music_gen.generate(
+                output_dir,
+                sid=sid,
+                style=style,
+                lyrics=lyrics,
+                seed=42001,
+                kind="song",
+                title=title,
+                target_lufs=target,
+            )
+        except music_gen.MusicGenerationError as error:
+            ledger.record(
+                "audio",
+                f"{script_path.name}:{line_number}",
+                "song_generation_failed",
+                f"yue2 song {title!r} could not be generated; narrating lyrics: {error}",
+                severity="warning",
+                evidence={"song_id": sid, "title": title, "chapter": chapter_name},
+                checkpoint={"chapter": chapter_name, "line": line_number},
+            )
+            wav_path = None
+
+    if wav_path is not None:
+        line_path = work_dir / f"{sub_idx:05d}.wav"
+        if not (line_path.exists() and line_path.stat().st_size >= 100):
+            line_path.parent.mkdir(parents=True, exist_ok=True)
+            os.link(wav_path, line_path)
+        line_paths.append(line_path)
+        line_meta.append(
+            {
+                "index": sub_idx,
+                "speaker": f"{speaker} (song)",
+                "text": f"[song: {title}]",
+                "path": line_path,
+            }
+        )
+        return
+
+    # narrator recourse: narrate the lyrics per line so the words are still heard.
+    narrate_speaker = speaker if speaker in speaker_set else "narrator"
+    for piece in split_long_text(lyrics.replace("\n", " ")):
+        line_path = work_dir / f"{sub_idx:05d}.wav"
+        line_paths.append(line_path)
+        line_meta.append({"index": sub_idx, "speaker": narrate_speaker, "text": piece, "path": line_path})
+        sub_idx += 1
+        if not (line_path.exists() and line_path.stat().st_size >= 100):
+            jobs.append({"speaker": narrate_speaker, "text": piece, "output_path": line_path})
+
+
+# ##################################################################
 # plan chapter
 # build the list of line paths and per-line jobs for one chapter; nothing
 # submitted here, so the caller can group jobs across chapters by speaker
 def plan_chapter(
     script_path: Path, audio_dir: Path, voices_dir: Path, speaker_set: set[str], ledger: RecoveryLedger | None = None
 ) -> tuple[Path, list[Path], list[dict], list[dict]]:
+    from src.pronunciation import lexicon_digest, pronounce_text
+
+    # The production lexicon (human-editable pronunciation.json) is applied
+    # ONLY to synthesis input; display text and script JSONL keep the author's
+    # spelling. Its content digest is bound into every line-WAV cache identity
+    # BEFORE the existence shortcut below, so editing a respelling rebuilds
+    # exactly the affected audio instead of silently reusing stale wavs.
+    project = audio_dir.parent
+    lex_digest = lexicon_digest(project)
     chapter_name = script_path.stem
     chapter_wav = audio_dir / f"{chapter_name}.wav"
     frozen_meta_path = script_path.with_name(script_path.name + ".hour.meta.json")
@@ -190,7 +281,26 @@ def plan_chapter(
                 )
                 continue
             speaker = next(iter(entry.keys()))
-            text = entry[speaker]
+            value = entry[speaker]
+            if isinstance(value, dict) and "song" in value:
+                _plan_song_line(
+                    song=value["song"],
+                    speaker=speaker,
+                    speaker_set=speaker_set,
+                    work_dir=work_dir,
+                    ledger=ledger,
+                    script_path=script_path,
+                    chapter_name=chapter_name,
+                    line_number=line_number,
+                    line_paths=line_paths,
+                    line_meta=line_meta,
+                    jobs=jobs,
+                    sub_idx=sub_idx,
+                )
+                sub_idx = len(line_paths)
+                raw_index += 1
+                continue
+            text = value
             if not isinstance(text, str) or not text.strip():
                 quarantine(
                     line_number, "script_line_text_unusable", "script line text is empty or not text; skipped", raw
@@ -207,6 +317,12 @@ def plan_chapter(
                 continue
             for piece in split_long_text(text):
                 line_path = work_dir / f"{sub_idx:05d}.wav"
+                synthesis_text = pronounce_text(piece, project) if lex_digest else piece
+                if lex_digest and not _line_cache_valid(line_path, piece, synthesis_text, speaker, lex_digest):
+                    # stale or unbound line wav: remove it AND any old sidecar so
+                    # the re-synthesized audio is rebound only after it exists.
+                    line_path.unlink(missing_ok=True)
+                    line_path.with_suffix(".json").unlink(missing_ok=True)
                 legacy_path = legacy_work_dir / f"{sub_idx:05d}.wav"
                 if (
                     is_remapped_frozen
@@ -222,8 +338,11 @@ def plan_chapter(
                     jobs.append(
                         {
                             "speaker": speaker,
-                            "text": piece,
+                            "text": synthesis_text,
                             "output_path": line_path,
+                            # display binding for the post-synthesis sidecar
+                            "display_text": piece,
+                            "lexicon_digest": lex_digest,
                         }
                     )
             raw_index += 1
@@ -232,6 +351,48 @@ def plan_chapter(
             "script_no_usable_lines", f"script has no usable lines: {script_path.name}", {"script": script_path.name}
         )
     return chapter_wav, line_paths, jobs, line_meta
+
+
+# ##################################################################
+# line cache identity
+# With a lexicon present, a line wav is only a cache hit when its sidecar
+# binds the exact synthesis inputs: original text, respelled text, speaker and
+# the lexicon content digest. Any edit to a respelling (or the text/speaker)
+# invalidates the cached wav before it can be reused; the job then re-synthesizes
+# and the sidecar is rewritten with the new identity.
+def _line_cache_valid(line_path: Path, display_text: str, synthesis_text: str, speaker: str, lex_digest: str) -> bool:
+    if not (line_path.exists() and line_path.stat().st_size >= 100):
+        return False
+    sidecar = line_path.with_suffix(".json")
+    try:
+        bound = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        bound.get("display_text") == display_text
+        and bound.get("synthesis_text") == synthesis_text
+        and bound.get("speaker") == speaker
+        and bound.get("lexicon_digest") == lex_digest
+    )
+
+
+def _write_line_sidecar(line_path: Path, display_text: str, synthesis_text: str, speaker: str, lex_digest: str) -> None:
+    sidecar = line_path.with_suffix(".json")
+    partial = sidecar.with_suffix(".json.partial")
+    partial.write_text(
+        json.dumps(
+            {
+                "display_text": display_text,
+                "synthesis_text": synthesis_text,
+                "speaker": speaker,
+                "lexicon_digest": lex_digest,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    partial.replace(sidecar)
 
 
 # ##################################################################
@@ -282,6 +443,14 @@ def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Pat
     # Phase 2: hand every pending line job to the selected TTS engine.
     if all_jobs:
         tts_engine.synthesize_jobs(all_jobs, output_dir)
+        # Rebind each freshly synthesized lexicon line to its exact inputs, only
+        # after its wav actually exists (an interrupted run leaves no sidecar,
+        # so the next run re-synthesizes instead of trusting partial audio).
+        for job in all_jobs:
+            if job.get("lexicon_digest") and job["output_path"].is_file():
+                _write_line_sidecar(
+                    job["output_path"], job["display_text"], job["text"], job["speaker"], job["lexicon_digest"]
+                )
 
     # Phase 3: concatenate each chapter from its (now complete) line wavs and
     # write the per-line timing manifest the movie storyboard aligns to.

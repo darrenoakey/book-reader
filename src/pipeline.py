@@ -304,6 +304,12 @@ def _run_pipeline_locked(
     from src.voice_assets import require_audio_binding
 
     require_audio_binding(output_dir, output_dir / "audio", tts_engine.engine_name())
+    from src.pronunciation import ensure_lexicon
+
+    # Idempotent pronunciation lexicon draft (human-editable afterwards); a
+    # completed-audio return never pays for it twice.
+    if not is_step_complete(output_dir, "audio"):
+        ensure_lexicon(output_dir)
     if is_step_complete(output_dir, "audio"):
         print_skip("Audio already synthesized")
     else:
@@ -320,7 +326,7 @@ def _run_pipeline_locked(
     print_step(7, "Assemble M4B audiobook")
     if audiobook_only:
         with _time_step(output_dir, "m4b"):
-            m4b_path = assemble_m4b(output_dir, title, author, require_generated_cover=True)
+            m4b_path = assemble_m4b(output_dir, title, author, require_generated_cover=True, generate_music_assets=True)
         print_done(f"Audiobook {m4b_path.name}")
         mark_step_complete(output_dir, "m4b")
     elif is_step_complete(output_dir, "m4b"):
@@ -328,7 +334,7 @@ def _run_pipeline_locked(
         m4b_path = output_dir / f"{output_dir.name}.m4b"
     else:
         with _time_step(output_dir, "m4b"):
-            m4b_path = assemble_m4b(output_dir, title, author)
+            m4b_path = assemble_m4b(output_dir, title, author, generate_music_assets=True)
         print_done(f"Created {m4b_path.name}")
         mark_step_complete(output_dir, "m4b")
     if audiobook_only:

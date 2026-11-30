@@ -91,6 +91,35 @@ def _names_in(quote: str, forms: set[str]) -> bool:
 
 
 # ##################################################################
+# kinship direction
+# A one-named kinship quote states its direction through grammar. In
+# apposition ("her mother, Mavi") the named person IS the kin noun; when the
+# named person comes first and the kin phrase follows later in the clause
+# ("Nell was trying to get her mother's leg out"), the possessive refers back
+# to the named person, who is therefore the OTHER side of the kin noun.
+_PARENT_NOUNS = r"mother|father|mum|mam|mom|dad|da|ma|pa|parent|grandmother|grandfather|grandmum|grandma|grandpa|granny|grandparent"
+_CHILD_NOUNS = r"daughter|son|child|boy|girl|grandson|granddaughter|grandchild"
+_KIN_PHRASE = re.compile(rf"\b(?:her|his|their)\s+(?P<noun>{_PARENT_NOUNS}|{_CHILD_NOUNS})(?:'s)?\b")
+
+
+def _named_role(quote: str, forms: set[str]) -> str | None:
+    """'parent' or 'child' when the grammar of a one-named quote fixes the named person's side."""
+    text = normalize_text(quote)
+    kin = list(_KIN_PHRASE.finditer(text))
+    names = [m for m in re.finditer(r"[\w']+", text) if m.group().removesuffix("'s") in forms]
+    if len(kin) != 1 or not names:
+        return None
+    phrase, noun_is_parent = kin[0], re.fullmatch(_PARENT_NOUNS, kin[0].group("noun")) is not None
+    for name in names:
+        between = text[name.end():phrase.start()] if name.end() <= phrase.start() else text[phrase.end():name.start()]
+        if re.fullmatch(r"[\s,;:()\-\"']*", between):
+            return "parent" if noun_is_parent else "child"
+    if all(name.end() <= phrase.start() for name in names) and not re.search(r"[.!?;]", text[names[-1].end():phrase.start()]):
+        return "child" if noun_is_parent else "parent"
+    return None
+
+
+# ##################################################################
 # chapter verification
 # the deterministic gate over one chapter's model output; returns the kept
 # items and the rejected ones with their reason code
@@ -135,9 +164,34 @@ def _verify_relation(item, text: str, names: dict[str, list[str]]) -> tuple[dict
         return None, "relation_unverified"
     if not (a_named and b_named) and not _POSSESSIVES.search(quote):
         return None, "relation_unverified"
+    if rel in _DIRECTED_EXCLUSIVE and a_named != b_named:
+        role = _named_role(quote, name_forms(a, names[a]) if a_named else name_forms(b, names[b]))
+        claimed = "parent" if a_named else "child"
+        if role is not None and role != claimed:
+            return None, "relation_direction_contradicted"
     if rel in SYMMETRIC and b < a:
         a, b = b, a
     return {"a": a, "rel": rel, "b": b, "quote": quote}, ""
+
+
+_FIRST_PERSON_PAST = re.compile(r"\b(?:i|we)\s+(?:was|were|had been)\b")
+
+
+def _spoken_past_age(quote: str, text: str) -> bool:
+    """A first-person past-tense age inside dialogue describes the past."""
+    needle = normalize_text(quote)
+    if not _FIRST_PERSON_PAST.search(needle):
+        return False
+    if '"' in needle:
+        return True
+    needle = needle.strip(" \"'")
+    for paragraph in re.split(r"\n\s*\n|\n", text):
+        haystack = normalize_text(paragraph)
+        position = haystack.find(needle)
+        if position >= 0:
+            # an odd number of quotation marks before it opens a speech
+            return haystack.count('"', 0, position) % 2 == 1
+    return False
 
 
 def _verify_evidence(item, text: str, names: dict[str, list[str]]) -> tuple[dict | None, str]:
@@ -161,6 +215,9 @@ def _verify_evidence(item, text: str, names: dict[str, list[str]]) -> tuple[dict
     )
     if not own and (others or not _SUBJECT_PRONOUNS.search(quote)):
         return None, "evidence_unverified"
+    if kind == "age" and _spoken_past_age(quote, text):
+        # "I was eighteen." said aloud is an age the speaker WAS, not their age now
+        return None, "evidence_past_age"
     return {"subject": subject, "kind": kind, "quote": quote, "fact": fact.strip()[:200]}, ""
 
 

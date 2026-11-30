@@ -170,3 +170,70 @@ def test_plan_edges_keep_planned_pairs_and_aged_relatives() -> None:
     }
     edges = relationships.plan_edges(document, {"mavi", "menolly"})
     assert [(e["a"], e["b"], e["evidence_ref"]) for e in edges] == [("mavi", "menolly", 0), ("petiron", "menolly", 1)]
+
+
+BELL = (
+    "A woman emerged from behind the bell, carrying a lamp. She was perhaps thirty. "
+    "Her name was sewn inside the cuff. Nell.\n\n"
+    "\u201cChildren?\u201d\n\n\u201cI\u2019m nineteen.\u201d\n\n\u201cI was eighteen.\u201d\n\n"
+    "Below the scaffold, Nell was trying to get her mother\u2019s leg out.\n\n"
+    "Mara, her mother, said nothing. Her daughter Nell laughed."
+)
+
+
+def _bell(**sections) -> dict:
+    base = {
+        "characters": {
+            "nell": {"name": "Nell", "voice": "woman", "look": ""},
+            "mara": {"name": "Mara", "voice": "woman", "look": ""},
+            "ista": {"name": "Ista", "voice": "woman", "look": ""},
+        },
+    }
+    base.update(sections)
+    return base
+
+
+@pytest.mark.parametrize(
+    ("subject", "obj", "quote", "kept"),
+    [
+        # the possessive refers back to the named person: Nell is the CHILD
+        ("nell", "mara", "Nell was trying to get her mother\u2019s leg out.", False),
+        ("mara", "nell", "Nell was trying to get her mother\u2019s leg out.", True),
+        # apposition: the named person IS the kin noun
+        ("mara", "nell", "Mara, her mother, said nothing.", True),
+        ("nell", "mara", "Mara, her mother, said nothing.", False),
+        ("mara", "nell", "Her daughter Nell laughed.", True),
+        ("nell", "mara", "Her daughter Nell laughed.", False),
+    ],
+)
+def test_parent_direction_follows_the_quote_grammar(subject: str, obj: str, quote: str, kept: bool) -> None:
+    relation = {"subject": subject, "relation": "parent_of", "object": obj, "quote": quote}
+    found = relationships.verify_chapter(_bell(relations=[relation]), BELL, "07.txt")
+    if kept:
+        assert [(r["a"], r["b"]) for r in found["relations"]] == [(subject, obj)]
+    else:
+        assert found["relations"] == [] and [r["code"] for r in found["rejected"]] == ["relation_direction_contradicted"]
+
+
+def test_existing_apposition_direction_is_unchanged() -> None:
+    reversed_claim = {"subject": "menolly", "relation": "parent_of", "object": "mavi", "quote": "Her mother, Mavi"}
+    found = relationships.verify_chapter(_parsed(relations=[reversed_claim]), CHAPTER, "03.txt")
+    assert [r["code"] for r in found["rejected"]] == ["relation_direction_contradicted"]
+
+
+def test_spoken_past_age_is_not_a_current_age() -> None:
+    past = {"subject": "mara", "kind": "age", "fact": "eighteen", "quote": "\u201cI was eighteen.\u201d"}
+    unquoted = {"subject": "mara", "kind": "age", "fact": "eighteen", "quote": "I was eighteen."}
+    present = {"subject": "ista", "kind": "age", "fact": "nineteen", "quote": "\u201cI\u2019m nineteen.\u201d"}
+    narrated = {"subject": "nell", "kind": "age", "fact": "perhaps thirty", "quote": "Nell. She was perhaps thirty."}
+    narrated["quote"] = "She was perhaps thirty."
+    found = relationships.verify_chapter(_bell(evidence=[past, unquoted, present, narrated]), BELL, "02.txt")
+    assert [(e["subject"], e["fact"]) for e in found["evidence"]] == [("ista", "nineteen"), ("nell", "perhaps thirty")]
+    assert [r["code"] for r in found["rejected"]] == ["evidence_past_age", "evidence_past_age"]
+
+
+def test_first_person_narration_age_outside_dialogue_is_kept() -> None:
+    text = "I was nineteen that summer, and Ista was the only name I had."
+    item = {"subject": "ista", "kind": "age", "fact": "nineteen", "quote": "I was nineteen that summer"}
+    found = relationships.verify_chapter(_bell(evidence=[item]), text, "01.txt")
+    assert [e["fact"] for e in found["evidence"]] == ["nineteen"]

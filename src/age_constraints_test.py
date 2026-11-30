@@ -67,6 +67,9 @@ def test_numeric_age_keeps_its_contract() -> None:
     assert numeric_age("40s-50s") == 50
     assert numeric_age("fifties") == 55
     assert numeric_age("unknown") is None
+    # a spelled-out age is concrete
+    assert numeric_age("nineteen") == 19
+    assert numeric_age("about twenty-two") == 22
 
 
 # ##################################################################

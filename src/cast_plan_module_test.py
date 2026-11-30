@@ -347,3 +347,23 @@ def test_contradictory_age_band_follows_the_numeric_age() -> None:
     plan = normalize_plan(raw, {"brekke"}, rows)
     assert plan["characters"]["brekke"]["age_band"] == "young_adult"
     assert plan["characters"]["brekke"]["approx_age"] == "early 20s"
+
+
+def test_spelled_out_age_drives_band_and_description_check() -> None:
+    from src.cast_plan import normalize_plan
+    from src.voice_acoustic import description_violations
+
+    raw = {"characters": {"ista": {"gender": "female", "age_band": "young_adult", "approx_age": "nineteen",
+                                   "accent": "unknown", "vocal_size": "light"}}, "cohorts": []}
+    plan = normalize_plan(raw, {"ista"}, [{"id": "ista", "name": "Ista"}])
+    assert plan["characters"]["ista"]["age_band"] == "teen"
+    # a plan persisted before spelled-out ages were read is checked by its own approx_age
+    stale = {"gender": "female", "age_band": "young_adult", "approx_age": "nineteen", "accent": "unknown"}
+    assert description_violations("A nineteen-year-old woman with a clear, direct voice.", stale) == []
+    assert description_violations("A young woman in her late teens, light and quick.", stale) == []
+    assert description_violations("A nineteen-year-old woman.", {**stale, "age_band": "older", "approx_age": None}) != []
+    assert description_violations("An elderly woman, frail and slow.", stale) != []
+    # "year-old woman" is a stated age, never the elderly cue "old woman"
+    adult = {"gender": "female", "age_band": "adult", "approx_age": "mid 40s", "accent": "unknown"}
+    assert description_violations("A 45-year-old woman, steady and low.", adult) == []
+    assert description_violations("An old woman, frail and slow.", adult) != []

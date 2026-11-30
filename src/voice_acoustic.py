@@ -41,7 +41,7 @@ _GENDER_POSITIVE = {
 }
 _AGE_CUES = {
     "child": ("child", "young child", "kid", "girl's", "boy's"),
-    "teen": ("teenage", "teen", "adolescent", "youthful"),
+    "teen": ("teenage", "teen", "teens", "adolescent", "youthful", "young"),
     "young_adult": ("young adult", "twenties", "early thirties", "youthful", "young"),
     "adult": ("adult", "thirties", "forties"),
     "middle_aged": ("middle-aged", "middle aged", "fifties", "forties"),
@@ -172,6 +172,37 @@ def strip_loud_delivery(description: str) -> str:
 _DECADES = {"twenties": 20, "thirties": 30, "forties": 40, "fifties": 50, "sixties": 60, "seventies": 70, "eighties": 80, "nineties": 90}
 
 
+def _age_number(token: str) -> int | None:
+    from src.age_constraints import _number
+
+    return _number(token)
+
+
+_WORD_AGE = (
+    r"\b((?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?"
+    r"|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen"
+    r"|one|two|three|four|five|six|seven|eight|nine)[- ]years?[- ]old\b"
+)
+
+
+def _effective_age_band(profile: dict) -> str | None:
+    """The plan's band, or the band its own concrete approx_age falls in when the two disagree.
+
+    The plan's normaliser already follows the numeric age; this keeps a plan
+    persisted before a spelled-out age ("nineteen") was understood coherent.
+    """
+    from src.age_constraints import AGE_BAND_RANGES, numeric_age
+
+    band = profile.get("age_band")
+    age = numeric_age(profile.get("approx_age"))
+    if age is None or band not in AGE_BAND_RANGES:
+        return band
+    low, high = AGE_BAND_RANGES[band]
+    if low <= age <= high:
+        return band
+    return next((name for name, (lo, hi) in AGE_BAND_RANGES.items() if lo <= age <= hi), band)
+
+
 def description_violations(description: str, profile: dict) -> list[str]:
     problems: list[str] = []
     text = self_description(description).lower()
@@ -186,10 +217,14 @@ def description_violations(description: str, profile: dict) -> list[str]:
             problems.append(f"description does not state gender '{gender}'")
         if any(_mentions(text, w) for w in _OPPOSITE_FORMS[gender]):
             problems.append(f"description implies the opposite gender; plan says '{gender}'")
-    age_band = profile.get("age_band")
+    age_band = _effective_age_band(profile)
     if age_band and age_band != "unknown":
         cues = _AGE_CUES.get(age_band, ())
         numeric_ages = [int(value) for value in re.findall(r"\b(\d{1,3})[- ]years?[- ]old\b", text)]
+        # a spelled-out age is an age too: "a nineteen-year-old woman"
+        numeric_ages += [
+            value for value in (_age_number(word) for word in re.findall(_WORD_AGE, text)) if value is not None
+        ]
         # decade words are ages too: "in her fifties or sixties" is checked against the band
         # (a middle-aged 50s-60s woman is not "elderly"; a middle-aged "seventies" still fails)
         numeric_ages += [_DECADES[word] for word in re.findall(r"\b(" + "|".join(_DECADES) + r")\b", text)]
@@ -197,7 +232,9 @@ def description_violations(description: str, profile: dict) -> list[str]:
         numeric_ages += [int(value) for value in re.findall(r"\b(?:age[d]?|about|around|early|mid|late)\s+(\d{1,3})s?\b", text)]
         ranges = AGE_BAND_RANGES
         numeric_match = any(ranges[age_band][0] <= age <= ranges[age_band][1] for age in numeric_ages) if age_band in ranges else False
-        if cues and not any(_mentions(text, cue) for cue in cues) and not numeric_match:
+        # "a 22-year-old woman" states an age, not "an old woman": word cues never read inside one
+        worded = re.sub(r"\byears?[- ]old\b", " years of age", text)
+        if cues and not any(_mentions(worded, cue) for cue in cues) and not numeric_match:
             problems.append(f"description has no '{age_band}' age cue")
         if numeric_ages and not numeric_match:
             problems.append(f"description states an incompatible numeric age for '{age_band}'")
@@ -207,7 +244,7 @@ def description_violations(description: str, profile: dict) -> list[str]:
         }
         for other, cues_other in hard_age_cues.items():
             # Job seniority and relative age ('older sister') do not mean elderly.
-            if other != age_band and any(_mentions(text, cue) for cue in cues_other):
+            if other != age_band and any(_mentions(worded, cue) for cue in cues_other):
                 problems.append(f"description implies age '{other}', plan says '{age_band}'")
     accent = (profile.get("accent") or "").lower()
     if accent and accent != "unknown":

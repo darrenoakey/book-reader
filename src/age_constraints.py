@@ -59,7 +59,10 @@ def numeric_age(approx_age: str | None) -> int | None:
     for word, decade in _DECADE_WORDS.items():
         if word in text:
             return decade + 5
-    return None
+    # a spelled-out age ("nineteen", "twenty-two") is as concrete as "19"
+    words = [_number(m.group("num").strip()) for m in _PIECE.finditer(text) if m.group("num")]
+    words = [value for value in words if value is not None and 0 < value <= 110]
+    return max(words) if words else None
 
 
 # ##################################################################

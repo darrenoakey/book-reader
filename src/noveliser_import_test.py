@@ -336,3 +336,24 @@ def test_pipeline_import_only_releases_lock(novel: Path) -> None:
             run_noveliser_pipeline(unique, import_only=True)
     finally:
         shutil.rmtree(out, ignore_errors=True)
+
+
+# ##################################################################
+# test an audiobook-only project narrates a verified noveliser import
+def test_audiobook_project_uses_verified_import(novel: Path, tmp_path: Path) -> None:
+    from src.pipeline import imported_audiobook_manifest, run_audiobook_pipeline
+
+    assert imported_audiobook_manifest(tmp_path / "empty") is None
+    out = tmp_path / "audiobook"
+    manifest = import_noveliser(novel, out)
+    assert imported_audiobook_manifest(out)["source_fingerprint"] == manifest["source_fingerprint"]
+    # a mismatched requested author fails before any voice or audio work
+    with pytest.raises(ValueError, match="differs from the requested author"):
+        run_audiobook_pipeline(novel, out, display_author="Somebody Else")
+    assert not (out / ".pipeline.lock").exists()
+    assert not is_step_complete(out, "voices_desc") and not (out / "audio").exists()
+    # a tampered imported script is never narrated
+    script = out / "script" / f"{manifest['chapters'][0]['stem']}.jsonl"
+    script.write_text(script.read_text(encoding="utf-8").replace("Elena", "Elaine", 1), encoding="utf-8")
+    with pytest.raises(NoveliserImportError):
+        imported_audiobook_manifest(out)

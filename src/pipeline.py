@@ -205,12 +205,27 @@ def run_audiobook_pipeline(
             source,
             output_dir,
             DEFAULT_RESOLUTION,
+            imported=imported_audiobook_manifest(output_dir),
             audiobook_only=True,
             display_author=display_author,
             series_required_characters=series_required_characters,
         )
     finally:
         release_lock(lock)
+
+
+# ##################################################################
+# imported audiobook manifest
+# An audiobook project that holds a verified noveliser import narrates the
+# noveliser's supplied speakers and frozen cast: the run reuses the imported
+# scripts instead of re-attributing the text with an LLM. A project with no
+# import returns None; a tampered or stale import fails closed.
+def imported_audiobook_manifest(output_dir: Path) -> dict | None:
+    from src.noveliser_import import read_manifest, verify_import
+
+    if read_manifest(output_dir) is None:
+        return None
+    return verify_import(output_dir)
 
 
 def _run_pipeline_locked(
@@ -242,6 +257,9 @@ def _run_pipeline_locked(
             title, author, written = extract_any(epub_path, output_dir)
         print_done(f"Extracted {len(written)} chapter files")
         mark_step_complete(output_dir, "extract")
+    if imported is not None and display_author and display_author != author:
+        # the imported intro and scripts are frozen; the import must name the requested author
+        raise ValueError(f"imported author {author!r} differs from the requested author {display_author!r}")
     if display_author and display_author != author:
         # EPUB metadata like "McCaffrey Anne": the request's spelling is what is spoken, tagged and printed
         from src.epub_extract import intro_text

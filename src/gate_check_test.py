@@ -44,6 +44,8 @@ def test_select_tests() -> None:
     assert "src/movie_images_test.py" not in entry
     schema = select_tests(["src/hourly_spans.py", "src/hourly_spans_test.py", "src/llm.py"])
     assert schema == (
+        "src/beamer_attribution_test.py",
+        "src/attribution_mode_test.py",
         "src/hourly_spans_test.py",
         "src/script_generate_test.py",
         "src/llm_test.py",

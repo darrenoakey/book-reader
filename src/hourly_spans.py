@@ -8,6 +8,7 @@ import json
 import re
 from pathlib import Path
 
+from src.beamer_attribution import beamer_enabled, beamer_label, classify_spans_beamer
 from src.llm import ask
 from src.scriptor_attribution import (
     CONFIG_PATH,
@@ -188,8 +189,10 @@ async def classify_spans_scriptor(
 
 # ##################################################################
 # classify spans
-# the existing qwen span classifier stays the production default; local/config.toml [scriptor] enabled = true
-# (or use_scriptor=True) opts a deployment into the scriptor model.
+# the engine is pinned per production in attribution_mode.txt at admission (see
+# src/attribution_mode.py) and passed here explicitly; when no pinned mode is supplied the
+# deployment config decides ONCE per call, with the fail-closed Beamer eligibility gate.
+# Precedence: explicit mode argument > pinned project mode > deployment config.
 async def classify_spans(
     text: str,
     speaker_ids: list[str],
@@ -197,8 +200,20 @@ async def classify_spans(
     scoped_references: list[dict] | None = None,
     names: dict[str, str] | None = None,
     use_scriptor: bool | None = None,
+    project_dir: Path | None = None,
+    mode: str | None = None,
 ) -> list[dict]:
-    if scriptor_enabled() if use_scriptor is None else use_scriptor:
+    from src import attribution_mode
+
+    if mode is None and project_dir is not None:
+        mode = attribution_mode.mode_for_project(project_dir)
+    if mode is None:
+        mode = "scriptor" if (scriptor_enabled() if use_scriptor is None else use_scriptor) else None
+        if mode is None and beamer_enabled():
+            mode = "beamer"
+    if mode == "beamer":
+        return await classify_spans_beamer(text, speaker_ids, approved_aliases, scoped_references, names, project_dir)
+    if mode == "scriptor":
         return await classify_spans_scriptor(text, speaker_ids, approved_aliases, scoped_references, names)
     return await classify_spans_llm(text, speaker_ids, approved_aliases, scoped_references)
 
@@ -207,7 +222,13 @@ async def classify_spans(
 # attribution label
 # names the engine that writes new hourly scripts so each chapter's metadata records which scriptor
 # version (or the legacy span classifier) produced it; computed from the same switch classify_spans uses.
-def attribution_label(use_scriptor: bool | None = None, path: Path = CONFIG_PATH) -> dict[str, str]:
+def attribution_label(use_scriptor: bool | None = None, path: Path = CONFIG_PATH, mode: str | None = None) -> dict[str, str]:
+    from src import attribution_mode
+
+    if mode is not None:
+        return attribution_mode.mode_label(mode, path)
+    if use_scriptor is None and beamer_enabled(path):
+        return beamer_label(path)
     if scriptor_enabled(path) if use_scriptor is None else use_scriptor:
         return {"engine": "scriptor", "model": load_scriptor_config(path).primary.model}
     return {"engine": "span-classifier"}

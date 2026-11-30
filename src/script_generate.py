@@ -373,6 +373,7 @@ def source_opens_with_title(chapter_text: str, chapter_title: str) -> bool:
 async def generate_chapter_script(
     chapter_text: str, chapter_title: str, speaker_ids: list[str],
     names: dict[str, str] | None = None, aliases: dict[str, str] | None = None,
+    project_dir: Path | None = None, mode: str | None = None,
 ) -> list[dict]:
     # The model chooses only a speaker ID. immutable_spans retains each source
     # sentence byte-for-byte, so a smaller backup model cannot omit or rewrite
@@ -380,7 +381,7 @@ async def generate_chapter_script(
     # The spoken heading is prepended only when the source does not already open
     # with it; otherwise the narrator said the chapter title twice.
     opens_with_title = source_opens_with_title(chapter_text, chapter_title)
-    body = await _attribute_body(chapter_text, speaker_ids, names=names, aliases=aliases)
+    body = await _attribute_body(chapter_text, speaker_ids, names=names, aliases=aliases, project_dir=project_dir, mode=mode)
     lines = body if opens_with_title else [{"narrator": chapter_title}, *body]
     # include_title=True tells the coverage check to compare line 0 as source
     # prose. That is true exactly when the source itself opens with the heading;
@@ -399,6 +400,8 @@ async def _attribute_body(
     speaker_ids: list[str],
     names: dict[str, str] | None = None,
     aliases: dict[str, str] | None = None,
+    project_dir: Path | None = None,
+    mode: str | None = None,
 ) -> list[dict]:
     from src import song_detect
 
@@ -409,7 +412,7 @@ async def _attribute_body(
         # plain classifier so a chapter is never lost to a song-detector bug.
         songs = []
     if not songs:
-        return await classify_spans(chapter_text, speaker_ids, approved_aliases=aliases, names=names)
+        return await classify_spans(chapter_text, speaker_ids, approved_aliases=aliases, names=names, project_dir=project_dir, mode=mode)
 
     # apply non-overlapping song spans in source order.
     songs.sort(key=lambda s: s["span"][0])
@@ -428,12 +431,12 @@ async def _attribute_body(
         start, end = song["span"]
         before = chapter_text[cursor:start]
         if before.strip():
-            lines.extend(await classify_spans(before, speaker_ids, approved_aliases=aliases, names=names))
+            lines.extend(await classify_spans(before, speaker_ids, approved_aliases=aliases, names=names, project_dir=project_dir, mode=mode))
         lines.append(_song_entry(song, speaker_ids))
         cursor = end
     tail = chapter_text[cursor:]
     if tail.strip():
-        lines.extend(await classify_spans(tail, speaker_ids, approved_aliases=aliases, names=names))
+        lines.extend(await classify_spans(tail, speaker_ids, approved_aliases=aliases, names=names, project_dir=project_dir, mode=mode))
     return lines
 
 
@@ -461,14 +464,20 @@ def _song_id(song: dict) -> str:
 # ##################################################################
 # generate script for chapter file
 # process a single chapter file to jsonl
-async def generate_script_for_file(chapter_path: Path, script_dir: Path, speaker_ids: list[str]) -> Path:
+async def generate_script_for_file(
+    chapter_path: Path,
+    script_dir: Path,
+    speaker_ids: list[str],
+    mode: str | None = None,
+    engine: dict[str, str] | None = None,
+) -> Path:
     script_name = chapter_path.stem + ".jsonl"
     script_path = script_dir / script_name
     chapter_text = chapter_path.read_text(encoding="utf-8")
     chapter_title = chapter_path.stem.split("-", 1)[-1].replace("_", " ").title()
     is_intro = chapter_path.name == "00-intro.txt"
     names, aliases = load_character_names(script_dir.parent, speaker_ids)
-    fingerprint = script_fingerprint(chapter_text, chapter_title, speaker_ids, is_intro, names, aliases)
+    fingerprint = script_fingerprint(chapter_text, chapter_title, speaker_ids, is_intro, names, aliases, engine=engine)
     cached = load_cached_script(script_path, fingerprint)
     if cached is not None:
         if is_intro:
@@ -481,7 +490,9 @@ async def generate_script_for_file(chapter_path: Path, script_dir: Path, speaker
     if is_intro:
         lines = [{"narrator": chapter_text}]
     else:
-        lines = await generate_chapter_script(chapter_text, chapter_title, speaker_ids, names, aliases)
+        lines = await generate_chapter_script(
+            chapter_text, chapter_title, speaker_ids, names, aliases, project_dir=script_dir.parent, mode=mode
+        )
         # the prepended heading is only extra when the source does not open with it
         validate_script_lines(
             lines,
@@ -574,12 +585,19 @@ async def generate_all_scripts(output_dir: Path) -> list[Path]:
     chapter_files = sorted(chapters_dir.glob("*.txt"))
     print(f"Generating {len(chapter_files)} chapter scripts in parallel...")
     ledger = RecoveryLedger(output_dir)
+    # the attribution engine is pinned per production at admission; resolve it once here so
+    # every chapter of this book is attributed by the same engine (whole-book consistency),
+    # and the fingerprint/label below matches what actually ran.
+    from src import attribution_mode
+
+    mode = attribution_mode.mode_for_project(output_dir)
+    engine = attribution_mode.mode_label(mode)
 
     async def one(index: int, path: Path) -> Path | None:
         # A data problem quarantines this chapter only (no script is published for it, nothing is
         # fabricated); infrastructure/store failures propagate fail-closed.
         try:
-            return await generate_script_for_file(path, script_dir, speaker_ids)
+            return await generate_script_for_file(path, script_dir, speaker_ids, mode=mode, engine=engine)
         except Exception as error:
             if not is_data_error(error) and not isinstance(error, ScriptGenerationError):
                 raise

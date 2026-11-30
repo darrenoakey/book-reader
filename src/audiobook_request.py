@@ -267,6 +267,20 @@ def _record_narrator_choice(project: Path, job: dict) -> None:
     path.write_text(text + "\n", encoding="utf-8")
 
 
+def _record_attribution_mode(project: Path) -> None:
+    """Pin the attribution engine at admission beside the production.
+
+    An admitted job keeps its mode forever: a later config flip never reroutes an active or
+    resumed render. A Beamer deployment without the explicit eligibility acknowledgement
+    fails closed here, before any text leaves the Mac.
+    """
+    from src import attribution_mode
+
+    if attribution_mode.pinned(project) is not None:
+        return
+    attribution_mode.pin(project, attribution_mode.resolve_for_admission())
+
+
 # ##################################################################
 # request
 # create (or return) the job for one book and make sure a worker owns it
@@ -671,6 +685,7 @@ def _work(config: dict[str, Path], job: dict) -> dict:
         raise ValueError(f"{source} changed since it was requested")
     bind_request(project, source, job["source_sha256"], parent_project)
     _record_narrator_choice(project, job)
+    _record_attribution_mode(project)
     if parent_project is not None:
         from src.series_voices import set_series_parent
         from src.tts_engine import engine_name

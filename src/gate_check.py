@@ -49,6 +49,11 @@ MOVIE_PATHS = {
     "src/hourly_spans_test.py",
     "src/scriptor_attribution.py",
     "src/scriptor_attribution_test.py",
+    "src/beamer_attribution.py",
+    "src/beamer_attribution_test.py",
+    "src/attribution_mode.py",
+    "src/attribution_mode_test.py",
+    "src/narrator_voice_proof_test.py",
     "src/llm.py",
     "src/llm_test.py",
     "src/script_generate.py",
@@ -131,7 +136,6 @@ RECOVERY_TESTS = (
     "src/catchup_runner_test.py",
     "src/audio_synth_test.py",
     "src/audio_synth_song_test.py",
-    "src/m4b_music_test.py",
     "src/series_bio_test.py",
     "src/cast_freeze_test.py",
     "src/cast_index_test.py",
@@ -154,6 +158,7 @@ RECOVERY_TESTS = (
     "src/noveliser_import_test.py",
     "src/cast_plan_test.py",
     "src/narrator_voice_test.py",
+    "src/narrator_voice_proof_test.py",
     "src/relationships_test.py",
     # audiobook production consumes data_recovery through the pipeline, cover,
     # verification and publish steps, so a recovery change must re-run them.
@@ -165,6 +170,18 @@ RECOVERY_TESTS = (
     # for unreadable/invalid lexicons and parent cycles, so a recovery change
     # must re-run its suite too.
     "src/pronunciation_test.py",
+    "src/tts_engine_test.py",
+    "src/m4b_music_test.py",
+    # arbiter_tts writes job wavs through audio_synth.write_line_wav, so it and every
+    # transitive consumer (breeze_voices, movie_images, voice_clone, and the
+    # voice_assets/voice_pitch graph) are recovery consumers whose suites must run
+    # when data_recovery changes.
+    "src/arbiter_tts_test.py",
+    "src/breeze_voices_test.py",
+    "src/movie_images_test.py",
+    "src/voice_clone_test.py",
+    "src/voice_assets_test.py",
+    "src/voice_pitch_test.py",
 )
 
 
@@ -289,7 +306,12 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/hour_continue_test.py": ("src/hour_continue_test.py",),
     "src/catchup_runner.py": ("src/catchup_runner_test.py",),
     "src/catchup_runner_test.py": ("src/catchup_runner_test.py",),
-    "src/hourly_spans.py": ("src/hourly_spans_test.py", "src/script_generate_test.py"),
+    "src/hourly_spans.py": (
+        "src/beamer_attribution_test.py",
+        "src/attribution_mode_test.py",
+        "src/hourly_spans_test.py",
+        "src/script_generate_test.py",
+    ),
     "src/hourly_spans_test.py": ("src/hourly_spans_test.py",),
     "src/scriptor_attribution.py": (
         "src/scriptor_attribution_test.py",
@@ -304,7 +326,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
         "src/scriptor_attribution_test.py",
     ),
     "src/llm_test.py": ("src/llm_test.py",),
-    "src/script_generate.py": ("src/script_generate_test.py",),
+    "src/script_generate.py": ("src/script_generate_test.py", "src/beamer_attribution_test.py", "src/attribution_mode_test.py", "src/hourly_spans_test.py"),
     "src/script_generate_test.py": ("src/script_generate_test.py",),
     "src/movie_images.py": ("src/movie_images_test.py",),
     "src/movie_images_test.py": ("src/movie_images_test.py",),
@@ -315,7 +337,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/audiobook_cover_test.py": ("src/audiobook_cover_test.py",),
     "src/audiobook_library.py": ("src/audiobook_library_test.py", "src/audiobook_request_test.py"),
     "src/audiobook_library_test.py": ("src/audiobook_library_test.py", "src/audiobook_request_test.py"),
-    "src/audiobook_request.py": ("src/audiobook_request_test.py",),
+    "src/audiobook_request.py": ("src/audiobook_request_test.py", "src/attribution_mode_test.py"),
     "src/audiobook_request_test.py": ("src/audiobook_request_test.py",),
     "src/books_delivery.py": ("src/books_delivery_test.py", "src/audiobook_request_test.py"),
     "src/books_delivery_test.py": ("src/books_delivery_test.py",),
@@ -363,7 +385,23 @@ IMPACT: dict[str, tuple[str, ...]] = {
     ),
     "src/narrator_voice_test.py": ("src/narrator_voice_test.py",),
     # the detached real-synthesis proof is exercised by the policy's own suite
-    "src/narrator_voice_proof.py": ("src/narrator_voice_test.py",),
+    "src/narrator_voice_proof.py": ("src/narrator_voice_test.py", "src/narrator_voice_proof_test.py"),
+    "src/narrator_voice_proof_test.py": ("src/narrator_voice_proof_test.py",),
+    "src/beamer_attribution.py": (
+        "src/beamer_attribution_test.py",
+        "src/attribution_mode_test.py",
+        "src/hourly_spans_test.py",
+        "src/script_generate_test.py",
+    ),
+    "src/beamer_attribution_test.py": ("src/beamer_attribution_test.py",),
+    "src/attribution_mode.py": (
+        "src/attribution_mode_test.py",
+        "src/beamer_attribution_test.py",
+        "src/hourly_spans_test.py",
+        "src/script_generate_test.py",
+        "src/audiobook_request_test.py",
+    ),
+    "src/attribution_mode_test.py": ("src/attribution_mode_test.py",),
     # the shared media-binary resolver every rendering module executes
     "src/media_tools.py": ("src/media_tools_test.py", "src/audio_synth_test.py", "src/m4b_assemble_test.py", "src/audiobook_verify_test.py", "src/audiobook_request_test.py", "src/hour_continue_test.py", "src/movie_assemble_test.py", "src/m4b_music_test.py", "src/music_gen_test.py"),
     "src/media_tools_test.py": ("src/media_tools_test.py",),

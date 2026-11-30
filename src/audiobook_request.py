@@ -267,18 +267,19 @@ def _record_narrator_choice(project: Path, job: dict) -> None:
     path.write_text(text + "\n", encoding="utf-8")
 
 
-def _record_attribution_mode(project: Path) -> None:
+def _record_attribution_mode(project: Path, job: dict) -> None:
     """Pin the attribution engine at admission beside the production.
 
     An admitted job keeps its mode forever: a later config flip never reroutes an active or
-    resumed render. A Beamer deployment without the explicit eligibility acknowledgement
-    fails closed here, before any text leaves the Mac.
+    resumed render. Beamer applies only when THIS job was admitted with the explicit
+    per-production beamer_eligible acknowledgement; anything else fails closed or keeps the
+    legacy engine, so no existing book's text can be rerouted to the external route.
     """
     from src import attribution_mode
 
     if attribution_mode.pinned(project) is not None:
         return
-    attribution_mode.pin(project, attribution_mode.resolve_for_admission())
+    attribution_mode.pin(project, attribution_mode.resolve_for_admission(bool(job.get("beamer_eligible"))))
 
 
 # ##################################################################
@@ -294,6 +295,7 @@ def request(
     series: str | None = None,
     series_required_characters: list[str] | None = None,
     narrator_voice: str | None = None,
+    beamer_eligible: bool = False,
 ) -> dict:
     config = settings(config_path)
     existing = exact_job(config, title, author)
@@ -360,6 +362,7 @@ def request(
                     "series": series,
                     "series_required_characters": list(series_required_characters or []),
                     "deliver": deliver,
+                    "beamer_eligible": bool(beamer_eligible),
                     "narrator_voice": (
                         narrator_voice_choice(narrator_voice) if narrator_voice is not None else None
                     ),
@@ -685,7 +688,7 @@ def _work(config: dict[str, Path], job: dict) -> dict:
         raise ValueError(f"{source} changed since it was requested")
     bind_request(project, source, job["source_sha256"], parent_project)
     _record_narrator_choice(project, job)
-    _record_attribution_mode(project)
+    _record_attribution_mode(project, job)
     if parent_project is not None:
         from src.series_voices import set_series_parent
         from src.tts_engine import engine_name

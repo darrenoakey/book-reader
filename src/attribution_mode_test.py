@@ -25,27 +25,27 @@ def _deploy(tmp_path: Path, body: str) -> Path:
     return cfg
 
 
-def test_admission_pins_beamer_only_when_eligible(tmp_path):
-    cfg = _deploy(tmp_path, "[beamer]\nenabled = true\neligible = true\n")
+def test_admission_pins_beamer_only_with_per_production_eligibility(tmp_path):
+    cfg = _deploy(tmp_path, "[beamer]\nenabled = true\n")
     project = tmp_path / "proj"
     project.mkdir()
-    mode = attribution_mode.resolve_for_admission(cfg)
+    mode = attribution_mode.resolve_for_admission(beamer_eligible=True, path=cfg)
     assert mode == "beamer"
     attribution_mode.pin(project, mode)
     assert attribution_mode.pinned(project) == "beamer"
 
 
-def test_admission_fails_closed_when_not_eligible(tmp_path):
-    cfg = _deploy(tmp_path, "[beamer]\nenabled = true\n")
-    with pytest.raises(ValueError, match="eligible"):
-        attribution_mode.resolve_for_admission(cfg)
+def test_admission_eligible_without_deployment_switch_fails_closed(tmp_path):
+    cfg = _deploy(tmp_path, "")
+    with pytest.raises(ValueError, match="enabled"):
+        attribution_mode.resolve_for_admission(beamer_eligible=True, path=cfg)
 
 
-def test_admission_defaults_to_scriptor_then_legacy(tmp_path):
-    cfg = _deploy(tmp_path, "[scriptor]\nenabled = true\nmodel = \"scriptor:v5\"\n")
-    assert attribution_mode.resolve_for_admission(cfg) == "scriptor"
-    cfg.write_text("", encoding="utf-8")
-    assert attribution_mode.resolve_for_admission(cfg) == "span-classifier"
+def test_admission_without_eligibility_keeps_legacy_even_with_switch_on(tmp_path):
+    cfg = _deploy(tmp_path, "[beamer]\nenabled = true\n[scriptor]\nenabled = true\nmodel = \"scriptor:v5\"\n")
+    assert attribution_mode.resolve_for_admission(beamer_eligible=False, path=cfg) == "scriptor"
+    cfg.write_text("[beamer]\nenabled = true\n", encoding="utf-8")
+    assert attribution_mode.resolve_for_admission(beamer_eligible=False, path=cfg) == "span-classifier"
 
 
 def test_pinned_mode_survives_config_flip(tmp_path):
@@ -57,11 +57,14 @@ def test_pinned_mode_survives_config_flip(tmp_path):
     assert attribution_mode.mode_for_project(project, cfg) == "beamer"
 
 
-def test_unpinned_project_follows_current_config(tmp_path):
+def test_unpinned_legacy_never_gets_beamer(tmp_path):
     project = tmp_path / "proj"
     project.mkdir()
-    cfg = _deploy(tmp_path, "[beamer]\nenabled = true\neligible = true\n")
-    assert attribution_mode.mode_for_project(project, cfg) == "beamer"
+    cfg = _deploy(tmp_path, "[beamer]\nenabled = true\n")
+    # the deployment switch alone must NOT reroute an existing unpinned production
+    assert attribution_mode.mode_for_project(project, cfg) == "span-classifier"
+    cfg.write_text("[beamer]\nenabled = true\n[scriptor]\nenabled = true\nmodel = \"scriptor:v5\"\n", encoding="utf-8")
+    assert attribution_mode.mode_for_project(project, cfg) == "scriptor"
 
 
 def test_mode_label_exact_beamer_identity(tmp_path):

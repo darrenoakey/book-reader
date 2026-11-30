@@ -38,7 +38,6 @@ import json
 import os
 import re
 import subprocess
-import threading
 import time
 
 # injectable pause so tests can observe backoff without real waiting
@@ -262,21 +261,90 @@ def _chunk_key(model: str, system: str, user_msg: str) -> str:
     return hashlib.sha256(material.encode()).hexdigest()
 
 
-def _load_chunk_cache(cache_dir: Path) -> dict[str, dict]:
-    path = cache_dir / "beamer_chunks.json"
-    if not path.is_file():
-        return {}
+# Per-chunk immutable files: beamer_cache/chunks/<key>.json. One file per chunk, written once
+# via a unique temp + os.link (no-clobber atomic), so concurrent chapters and concurrent
+# PROCESSES can never overwrite or reset each other's entries — there is no shared dictionary
+# and no whole-file rewrite. Resume simply reads whichever chunk files exist.
+def _chunks_dir(cache_dir: Path) -> Path:
+    return cache_dir / "chunks"
+
+
+def _chunk_path(cache_dir: Path, key: str) -> Path:
+    return _chunks_dir(cache_dir) / f"{key}.json"
+
+
+def _read_chunk(cache_dir: Path, key: str) -> dict | None:
+    path = _chunk_path(cache_dir, key)
     try:
         return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError):
-        return {}
+        # a torn or unreadable chunk file is treated as absent and re-fetched, never trusted
+        return None
 
 
-def _store_chunk_cache(cache_dir: Path, cache: dict[str, dict]) -> None:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    partial = cache_dir / "beamer_chunks.partial"
-    partial.write_text(json.dumps(cache, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-    partial.replace(cache_dir / "beamer_chunks.json")
+def _write_chunk(cache_dir: Path, key: str, record: dict) -> None:
+    """Atomic no-clobber publish of one chunk. If a sibling won the race, its bytes stand."""
+    chunks = _chunks_dir(cache_dir)
+    chunks.mkdir(parents=True, exist_ok=True)
+    target = _chunk_path(cache_dir, key)
+    temp = chunks / f".{key}.partial-{os.getpid()}-{time.monotonic_ns()}"
+    try:
+        temp.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        try:
+            os.link(temp, target)
+        except FileExistsError:
+            pass  # a sibling completed the same chunk first; its record is canonical
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+# Single-flight ownership: <key>.inflight is created O_CREAT|O_EXCL by the process that will
+# make the call. Other processes seeing the marker wait for the chunk file instead of
+# duplicating the submission (no double billing). A marker older than the call timeout plus
+# margin is reclaimed as stale.
+INFLIGHT_STALE_SECONDS = 2 * CALL_TIMEOUT_SECONDS + 120
+
+
+def _inflight_path(cache_dir: Path, key: str) -> Path:
+    return _chunks_dir(cache_dir) / f"{key}.inflight"
+
+
+def _try_own_chunk(cache_dir: Path, key: str) -> bool:
+    chunks = _chunks_dir(cache_dir)
+    chunks.mkdir(parents=True, exist_ok=True)
+    marker = _inflight_path(cache_dir, key)
+    try:
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            age = time.time() - marker.stat().st_mtime
+        except FileNotFoundError:
+            return _try_own_chunk(cache_dir, key)
+        if age > INFLIGHT_STALE_SECONDS:
+            marker.unlink(missing_ok=True)
+            return _try_own_chunk(cache_dir, key)
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(f"{os.getpid()} {time.time()}\n")
+    return True
+
+
+def _release_chunk_ownership(cache_dir: Path, key: str) -> None:
+    _inflight_path(cache_dir, key).unlink(missing_ok=True)
+
+
+def _await_chunk(cache_dir: Path, key: str, timeout_seconds: float) -> dict | None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        record = _read_chunk(cache_dir, key)
+        if record is not None:
+            return record
+        if not _inflight_path(cache_dir, key).exists():
+            return _read_chunk(cache_dir, key)
+        time.sleep(0.5)
+    return _read_chunk(cache_dir, key)
 
 
 # ##################################################################
@@ -297,8 +365,6 @@ def partition_chapter_beamer(
     allowed = {NARRATOR, "unknown"} | {c.id for c in characters}
     history = list(history or [])
     result: list[tuple[str, str]] = []
-    cache_lock = threading.Lock()
-    cache = _load_chunk_cache(cache_dir) if cache_dir else {}
     ceiling = ceiling or InFlightCeiling(config)
 
     for index, (start, end) in enumerate(passage_bounds(text)):
@@ -309,15 +375,22 @@ def partition_chapter_beamer(
         listed = select_characters(characters, raw, history)
         user_msg = user_message(listed, clip_previous(history[-10:]), raw.strip())
         key = _chunk_key(config.model, SYSTEM_PROMPT, user_msg)
-        with cache_lock:
-            cached = cache.get(key)
+        cached = _read_chunk(cache_dir, key) if cache_dir else None
+        if cached is None and cache_dir and not _try_own_chunk(cache_dir, key):
+            # another process owns this exact chunk right now: wait for its result rather
+            # than duplicating the submission (single-flight, no double billing)
+            cached = _await_chunk(cache_dir, key, config.timeout_seconds + 60)
         if cached is not None:
             content = cached["content"]
             meta = {k: v for k, v in cached.items() if k != "content"}
             from_cache = True
         else:
-            with ceiling:
-                outcome = beamer_chat(config, user_msg)
+            try:
+                with ceiling:
+                    outcome = beamer_chat(config, user_msg)
+            finally:
+                if cache_dir:
+                    _release_chunk_ownership(cache_dir, key)
             content = outcome.content
             meta = {
                 "served_model": outcome.served_model,
@@ -328,10 +401,8 @@ def partition_chapter_beamer(
                 "retry_after_seen": outcome.retry_after_seen,
             }
             from_cache = False
-            with cache_lock:
-                cache[key] = {"content": content, **meta}
-                if cache_dir:
-                    _store_chunk_cache(cache_dir, cache)
+            if cache_dir:
+                _write_chunk(cache_dir, key, {"content": content, **meta})
         if receipts_path:
             write_receipt(
                 receipts_path,

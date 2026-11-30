@@ -47,23 +47,29 @@ def beamer_deployment_eligible(path: Path | None = None) -> bool:
 
 
 def configured_mode(path: Path | None = None) -> str:
-    """The mode a NEW production is admitted with under the current deployment config."""
+    """The LEGACY mode a production uses when nothing pins it: scriptor when the deployment
+    opts into it, otherwise the span classifier. Beamer is never a configured default — it
+    only ever applies through an explicit per-production admission decision."""
     path = path or CONFIG_PATH
-    if beamer_deployment_enabled(path):
-        if not beamer_deployment_eligible(path):
-            raise ValueError(
-                "[beamer] enabled = true but eligible is not true: refusing to admit a Beamer "
-                "production without the explicit external-submission acknowledgement"
-            )
-        return "beamer"
     if _values(path).get("scriptor", {}).get("enabled", False) is True:
         return "scriptor"
     return "span-classifier"
 
 
-def resolve_for_admission(path: Path | None = None) -> str:
-    """Mode pinned onto a newly admitted production. Fails closed on a Beamer deployment
-    without eligibility; never silently substitutes another engine."""
+def resolve_for_admission(beamer_eligible: bool = False, path: Path | None = None) -> str:
+    """Mode pinned onto a newly admitted production.
+
+    beamer_eligible is the per-production acknowledgement that THIS book's text may leave the
+    Mac for the external route; the deployment's [beamer] enabled is only the master switch.
+    An eligible request without the deployment switch fails closed rather than downgrading.
+    """
+    if beamer_eligible:
+        if not beamer_deployment_enabled(path):
+            raise ValueError(
+                "production is marked Beamer-eligible but [beamer] enabled is not true; "
+                "refusing to admit rather than silently downgrading the engine"
+            )
+        return "beamer"
     return configured_mode(path)
 
 
@@ -84,9 +90,10 @@ def pinned(project: Path) -> str | None:
 
 
 def mode_for_project(project: Path, path: Path | None = None) -> str:
-    """The mode a production must use: the pinned admission decision when present, otherwise
-    the current configured mode (a pre-pinning production keeps whatever the deployment says
-    today, matching how narrator_voice treats legacy projects)."""
+    """The mode a production must use: the pinned admission decision when present. A
+    pre-pinning production keeps the LEGACY engine (scriptor when enabled, else the span
+    classifier) — Beamer never applies to an unpinned production, so enabling the deployment
+    switch can never reroute or resubmit an existing book's text."""
     return pinned(project) or configured_mode(path)
 
 

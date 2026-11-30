@@ -392,3 +392,142 @@ def _run_book(path: str, out: str, locks_dir: str) -> None:
     config = BeamerConfig(model=beamer.MODEL, max_in_flight=5, timeout_seconds=300, locks_dir=Path(locks_dir))
     lines = partition_chapter_beamer(text, _characters(), config)
     Path(out).write_text(json.dumps(lines), encoding="utf-8")
+
+
+# ##################################################################
+# cache race regression: concurrent chapters in ONE book + cross-process single-flight
+SECOND_FIXTURE = (
+    '"The wind is rising," said Captain Mara, tightening the halyard. '
+    '"Then reef the mainsail," replied Old Fenwick, coil in hand. '
+    'Mara nodded once. "Reef it, and double the watch." '
+    '"The crew is tired," said the boatswain. '
+    '"The sea does not care," Mara answered. '
+    'Fenwick chuckled, low and warm. "She speaks the truth, lad. '
+    'The tide waits for no one." '
+)
+
+
+def test_concurrent_chapters_one_book_preserve_both_cache_sets(monkeypatch, tmp_path):
+    """Two chapters of the SAME book partition simultaneously (as generate_all_scripts
+    gathers them). Each chapter's chunks land in per-chunk files; neither chapter's
+    completions can overwrite or reset the other's entries."""
+    import concurrent.futures
+
+    def fake_chat(config, user_msg, system=SYSTEM_PROMPT):
+        # deterministic per-prompt answer: echo speaker-tagged fixture lines
+        fixture = FIXTURE if "tide is turning" in user_msg else SECOND_FIXTURE
+        return beamer.BeamerResult(
+            content=_jsonl_response() if fixture is FIXTURE else _jsonl_response_2(),
+            served_model=beamer.MODEL, latency_ms=1.0, input_tokens=1, output_tokens=1, attempts=1,
+        )
+
+    monkeypatch.setattr(beamer, "beamer_chat", fake_chat)
+    config = _config(tmp_path)
+    cache_dir = tmp_path / "cache"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(partition_chapter_beamer, FIXTURE, _characters(), config, None, cache_dir, None)
+        fut_b = pool.submit(partition_chapter_beamer, SECOND_FIXTURE, _characters(), config, None, cache_dir, None)
+        lines_a, lines_b = fut_a.result(60), fut_b.result(60)
+    assert "".join(p for _, p in lines_a) == FIXTURE
+    assert "".join(p for _, p in lines_b) == SECOND_FIXTURE
+    chunks = list((cache_dir / "chunks").glob("*.json"))
+    assert len(chunks) >= 2, f"expected per-chunk files for both chapters, found {len(chunks)}"
+    # every chunk file is individually valid JSON (no torn shared write)
+    for chunk in chunks:
+        record = json.loads(chunk.read_text())
+        assert "content" in record and "served_model" in record
+
+
+def _jsonl_response_2() -> str:
+    return "\n".join(
+        json.dumps({speaker: words})
+        for speaker, words in [
+            ("captain_mara", "The wind is rising,"),
+            ("narrator", "said Captain Mara, tightening the halyard."),
+            ("old_fenwick", "Then reef the mainsail,"),
+            ("narrator", "replied Old Fenwick, coil in hand. Mara nodded once."),
+            ("captain_mara", "Reef it, and double the watch."),
+            ("boatswain", "The crew is tired,"),
+            ("narrator", "said the boatswain."),
+            ("captain_mara", "The sea does not care,"),
+            ("narrator", "Mara answered. Fenwick chuckled, low and warm."),
+            ("old_fenwick", "She speaks the truth, lad. The tide waits for no one."),
+        ]
+    )
+
+
+def test_stop_resume_reuses_both_chapter_caches_zero_repeat_calls(monkeypatch, tmp_path):
+    """Simulated stop after chapter A completes: resume must reuse BOTH chapters' cached
+    chunks with zero repeat submissions."""
+    calls = {"n": 0}
+
+    def counting_chat(config, user_msg, system=SYSTEM_PROMPT):
+        calls["n"] += 1
+        content = _jsonl_response() if "tide is turning" in user_msg else _jsonl_response_2()
+        return beamer.BeamerResult(
+            content=content, served_model=beamer.MODEL, latency_ms=1.0,
+            input_tokens=1, output_tokens=1, attempts=1,
+        )
+
+    monkeypatch.setattr(beamer, "beamer_chat", counting_chat)
+    config = _config(tmp_path)
+    cache_dir = tmp_path / "cache"
+    # first run: chapter A only (then 'crash')
+    partition_chapter_beamer(FIXTURE, _characters(), config, None, cache_dir, None)
+    first_calls = calls["n"]
+    # resume: both chapters — A must come entirely from cache, B bills only its own chunks
+    partition_chapter_beamer(FIXTURE, _characters(), config, None, cache_dir, None)
+    assert calls["n"] == first_calls, "resumed chapter A re-billed cached chunks"
+    partition_chapter_beamer(SECOND_FIXTURE, _characters(), config, None, cache_dir, None)
+    billed_b = calls["n"] - first_calls
+    assert billed_b >= 1
+    # full resume of both: zero new calls
+    before = calls["n"]
+    partition_chapter_beamer(FIXTURE, _characters(), config, None, cache_dir, None)
+    partition_chapter_beamer(SECOND_FIXTURE, _characters(), config, None, cache_dir, None)
+    assert calls["n"] == before, "full resume re-billed cached chunks"
+
+
+def _own_and_hold(cache_dir: str, key: str, hold: float, started, release) -> None:
+    config_dir = Path(cache_dir)
+    owned = beamer._try_own_chunk(config_dir, key)
+    started.put(owned)
+    if owned:
+        import time as _time
+
+        _time.sleep(hold)
+        beamer._write_chunk(config_dir, key, {"content": "owned-result", "served_model": beamer.MODEL})
+        beamer._release_chunk_ownership(config_dir, key)
+
+
+def test_single_flight_across_processes_no_duplicate_submission(tmp_path):
+    """Two processes needing the same chunk key: exactly one owns the call; the other waits
+    and reuses the result — no duplicate submission."""
+    cache_dir = tmp_path / "cache"
+    key = "deadbeef" * 8
+    ctx = multiprocessing.get_context("spawn")
+    started: multiprocessing.Queue = ctx.Queue()
+    owner = ctx.Process(target=_own_and_hold, args=(str(cache_dir), key, 2.0, started, None))
+    owner.start()
+    assert started.get(timeout=10) is True
+    waiter = ctx.Process(target=_own_and_hold, args=(str(cache_dir), key, 0.0, started, None))
+    waiter.start()
+    assert started.get(timeout=10) is False, "second process must NOT own an in-flight chunk"
+    owner.join(15)
+    waiter.join(15)
+    record = beamer._read_chunk(cache_dir, key)
+    assert record is not None and record["content"] == "owned-result"
+
+
+def test_stale_inflight_marker_is_reclaimed(tmp_path):
+    cache_dir = tmp_path / "cache"
+    key = "cafe" * 16
+    (cache_dir / "chunks").mkdir(parents=True)
+    marker = beamer._inflight_path(cache_dir, key)
+    marker.write_text("99999 0\n", encoding="utf-8")
+    import os as _os
+
+    old = 1_000_000.0
+    _os.utime(marker, (old, old))
+    assert beamer._try_own_chunk(cache_dir, key) is True
+    beamer._release_chunk_ownership(cache_dir, key)

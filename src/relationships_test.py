@@ -237,3 +237,41 @@ def test_first_person_narration_age_outside_dialogue_is_kept() -> None:
     item = {"subject": "ista", "kind": "age", "fact": "nineteen", "quote": "I was nineteen that summer"}
     found = relationships.verify_chapter(_bell(evidence=[item]), text, "01.txt")
     assert [e["fact"] for e in found["evidence"]] == ["nineteen"]
+
+
+BELL_CH1 = (
+    "He also checked her work twice, though she was nineteen now and had found faults he missed. "
+    "She had been eleven when a casting mold burst. Ista woke with her cheek on a coil of rope. "
+    "At eleven she could pour. Twelve years ago Tavit's teacher went below. "
+    "Ista was eleven when the mold burst. She walked at ten paces from the pit."
+)
+
+
+@pytest.mark.parametrize(
+    ("quote", "fact", "code"),
+    [
+        ("though she was nineteen now", "nineteen", None),
+        ("She had been eleven when a casting mold burst.", "eleven", "evidence_past_age"),
+        ("Ista was eleven when the mold burst.", "eleven", "evidence_past_age"),
+        ("At eleven she could pour.", "eleven", "evidence_past_age"),
+        # a quote that states no age cannot carry an inferred age
+        ("Ista woke with her cheek on a coil of rope", "young adult or early 30s (inferred from context)", "evidence_no_stated_age"),
+        # the fact must be what the quote says
+        ("though she was nineteen now", "early 30s", "evidence_fact_unsupported"),
+    ],
+)
+def test_age_evidence_must_state_a_current_age(quote: str, fact: str, code: str | None) -> None:
+    item = {"subject": "ista", "kind": "age", "fact": fact, "quote": quote}
+    found = relationships.verify_chapter(_bell(evidence=[item]), BELL_CH1, "01.txt")
+    if code is None:
+        assert [e["fact"] for e in found["evidence"]] == [fact]
+    else:
+        assert found["evidence"] == [] and [r["code"] for r in found["rejected"]] == [code]
+
+
+def test_distance_after_at_is_not_a_past_age() -> None:
+    item = {"subject": "ista", "kind": "age", "fact": "nineteen", "quote": "though she was nineteen now"}
+    text = BELL_CH1
+    found = relationships.verify_chapter(_bell(evidence=[item]), text, "01.txt")
+    assert [e["fact"] for e in found["evidence"]] == ["nineteen"]
+    assert not relationships._past_age("She walked at ten paces from the pit.", text)

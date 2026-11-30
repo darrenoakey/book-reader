@@ -175,13 +175,26 @@ def _verify_relation(item, text: str, names: dict[str, list[str]]) -> tuple[dict
 
 
 _FIRST_PERSON_PAST = re.compile(r"\b(?:i|we)\s+(?:was|were|had been)\b")
+# Narrated past ages: a past-perfect age ("She had been eleven"), an age tied
+# to an earlier moment ("was eleven when", "at eleven"), or one dated back in
+# time ("twelve years ago"). Plain narrative past tense ("She was perhaps
+# thirty.") is how a past-tense book states a CURRENT age and is kept.
+_NARRATED_PAST = re.compile(
+    r"\bhad been\s+(?:\w+\s+){0,2}?(?:\d{1,3}|[a-z]+teen|[a-z]+ty|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b"
+    r"|\b(?:was|were)\s+(?:only\s+|just\s+|barely\s+)?(?:\d{1,3}|[a-z]+teen|[a-z]+ty|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s+years?\s+old)?\s*,?\s+when\b"
+    r"|\bat (?:the age of\s+)?(?:\d{1,3}|[a-z]+teen|[a-z]+ty|ten|eleven|twelve)\b(?!\s*(?:o'clock|paces|feet|yards|miles|steps))"
+    r"|\byears? ago\b|\bas a (?:child|girl|boy)\b"
+)
 
 
-def _spoken_past_age(quote: str, text: str) -> bool:
-    """A first-person past-tense age inside dialogue describes the past."""
+def _past_age(quote: str, text: str) -> bool:
+    """True when the quote states an age the subject HAD, not the age they have now."""
     needle = normalize_text(quote)
+    if _NARRATED_PAST.search(needle):
+        return True
     if not _FIRST_PERSON_PAST.search(needle):
         return False
+    # "I was eighteen." said aloud is an age the speaker was, not their age now
     if '"' in needle:
         return True
     needle = needle.strip(" \"'")
@@ -192,6 +205,24 @@ def _spoken_past_age(quote: str, text: str) -> bool:
             # an odd number of quotation marks before it opens a speech
             return haystack.count('"', 0, position) % 2 == 1
     return False
+
+
+def _stated_age(quote: str, fact: str) -> str:
+    """'' when the quote states the fact's age; otherwise the rejection code.
+
+    The quote is the evidence and the fact only paraphrases it. A fact the
+    model inferred ("young adult (implied by context)") from a quote that
+    states no age would become a hard constraint the plan can never satisfy.
+    """
+    from src.age_constraints import parse_age_text
+
+    stated = parse_age_text(quote)
+    if stated is None:
+        return "evidence_no_stated_age"
+    claimed = parse_age_text(fact)
+    if claimed is not None and (claimed[1] < stated[0] or stated[1] < claimed[0]):
+        return "evidence_fact_unsupported"
+    return ""
 
 
 def _verify_evidence(item, text: str, names: dict[str, list[str]]) -> tuple[dict | None, str]:
@@ -215,9 +246,12 @@ def _verify_evidence(item, text: str, names: dict[str, list[str]]) -> tuple[dict
     )
     if not own and (others or not _SUBJECT_PRONOUNS.search(quote)):
         return None, "evidence_unverified"
-    if kind == "age" and _spoken_past_age(quote, text):
-        # "I was eighteen." said aloud is an age the speaker WAS, not their age now
-        return None, "evidence_past_age"
+    if kind == "age":
+        code = _stated_age(quote, fact)
+        if code:
+            return None, code
+        if _past_age(quote, text):
+            return None, "evidence_past_age"
     return {"subject": subject, "kind": kind, "quote": quote, "fact": fact.strip()[:200]}, ""
 
 

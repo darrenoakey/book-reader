@@ -170,6 +170,36 @@ def test_response_identity_collision_fails_closed() -> None:
         normalize_plan(raw, {"felena"}, [{"id": "felena", "name": "Felena"}])
 
 
+def _profile(gender: str) -> dict:
+    return {"gender": gender, "age_band": "adult", "accent": "unknown", "vocal_size": "medium"}
+
+
+def test_response_keyed_by_exact_display_names_is_repaired() -> None:
+    raw = {"characters": {"Mara": _profile("female"), "Senn": _profile("male"), "Narrator": _profile("male")}, "cohorts": []}
+    rows = [{"id": "mara", "name": "Mara"}, {"id": "senn", "name": "Senn"}, {"id": "narrator", "name": "Narrator"}]
+    plan = normalize_plan(raw, {"mara", "senn", "narrator"}, rows)
+    assert plan["characters"]["mara"]["gender"] == "female"
+    assert plan["characters"]["senn"]["gender"] == "male"
+    assert set(plan["characters"]) == {"mara", "senn", "narrator"}
+
+
+@pytest.mark.parametrize(
+    "characters",
+    [
+        # two identities share a display name: which one "Nell" means is unknowable
+        {"Nell": _profile("female"), "mara": _profile("female")},
+        # a key that is nobody's display name
+        {"Nell": _profile("female"), "Mara": _profile("female"), "Stranger": _profile("male")},
+        # a display name that collides with an id already answered
+        {"nell": _profile("female"), "Nell": _profile("male"), "mara": _profile("female")},
+    ],
+)
+def test_display_name_repair_never_guesses(characters: dict) -> None:
+    rows = [{"id": "nell", "name": "Nell"}, {"id": "nell_b", "name": "Nell"}, {"id": "mara", "name": "Mara"}]
+    with pytest.raises(ValueError, match="identity mismatch"):
+        normalize_plan({"characters": characters, "cohorts": []}, {"nell", "nell_b", "mara"}, rows)
+
+
 # ##################################################################
 # live schema boundary
 # native structured output is required for the live whole-cast request; legacy

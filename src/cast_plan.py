@@ -375,8 +375,20 @@ def band_conflict(age_band: str, approx_age: str | None) -> int | None:
     return None if low <= age <= high else age
 
 
-def _repair_response_identity_keys(raw: dict, known: set[str]) -> dict:
-    """Repair only an unambiguous one-key model typo; never merge identities."""
+def _fold_name(text: str) -> str:
+    return " ".join(str(text).split()).casefold()
+
+
+def _repair_response_identity_keys(raw: dict, known: set[str], names: dict[str, str] | None = None) -> dict:
+    """Repair only unambiguous key slips; never merge identities.
+
+    A model may key the plan by each character's exact display name instead of
+    its id ("Mara" for "mara"). That is repaired only when every emitted
+    unknown key is exactly one requested identity's display name (case and
+    spacing folded), each identity is claimed once, and no repaired key
+    collides with one already present. Otherwise a single near-match typo may
+    be repaired; anything else stays a mismatch and fails closed.
+    """
     import difflib
 
     characters = raw.get("characters")
@@ -384,6 +396,25 @@ def _repair_response_identity_keys(raw: dict, known: set[str]) -> dict:
         return raw
     missing = known - set(characters)
     extra = set(characters) - known
+    if names and missing and extra:
+        by_name: dict[str, list[str]] = {}
+        for char_id in known:
+            by_name.setdefault(_fold_name(names.get(char_id, "")), []).append(char_id)
+        mapping: dict[str, str] = {}
+        for emitted in extra:
+            # the display name must belong to exactly one identity in the whole cast
+            owners = by_name.get(_fold_name(emitted), [])
+            if len(owners) != 1 or owners[0] not in missing:
+                mapping = {}
+                break
+            mapping[emitted] = owners[0]
+        if mapping and len(mapping) == len(extra) and len(set(mapping.values())) == len(mapping):
+            repaired = {mapping.get(key, key): value for key, value in characters.items()}
+            if len(repaired) == len(characters):
+                raw = {**raw, "characters": repaired}
+                characters = repaired
+                missing = known - set(characters)
+                extra = set(characters) - known
     if len(missing) != 1 or len(extra) != 1:
         return raw
     wanted = next(iter(missing))
@@ -404,7 +435,7 @@ def normalize_plan(raw: dict, known: set[str], rows: list[dict]) -> dict:
     A single unambiguous near-match key is repaired without changing the
     character's evidence or allowing an existing identity to be overwritten.
     """
-    raw = _repair_response_identity_keys(raw, known)
+    raw = _repair_response_identity_keys(raw, known, {row["id"]: row.get("name", "") for row in rows})
     characters_in = raw.get("characters") if isinstance(raw.get("characters"), dict) else {}
     missing = sorted(known - set(characters_in))
     extra = sorted(set(characters_in) - known)

@@ -3,7 +3,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from src.m4b_assemble import (
+    _announcement_text,
     assemble_m4b,
     generate_chime,
     generate_silence,
@@ -210,3 +213,26 @@ def test_generate_chime_idempotent() -> None:
         chime_path.write_bytes(b"PRESERVED")
         generate_chime(chime_path)
         assert chime_path.read_bytes() == b"PRESERVED"
+
+
+def test_announcement_text_uses_existing_timeline(tmp_path: Path) -> None:
+    chapter = tmp_path / "01-chapter_1.wav"
+    timeline = chapter.with_suffix(".timeline.json")
+    assert _announcement_text("Dragonsong", "Chapter 1", chapter) == "Dragonsong. Chapter 1."
+    line = {"index": 0, "speaker": "narrator", "text": "Chapter 1\n\n", "start": 0.0, "end": 1.0}
+    timeline.write_text(json.dumps({"chapter": chapter.stem, "lines": [line]}), encoding="utf-8")
+    assert _announcement_text("Dragonsong", "Chapter 1", chapter) == "Dragonsong."
+    line["text"] = "A different opening"
+    timeline.write_text(json.dumps({"chapter": chapter.stem, "lines": [line]}), encoding="utf-8")
+    assert _announcement_text("Dragonsong", "Chapter 1", chapter) == "Dragonsong. Chapter 1."
+    line["speaker"] = "someone else"
+    timeline.write_text(json.dumps({"chapter": chapter.stem, "lines": [line]}), encoding="utf-8")
+    assert _announcement_text("Dragonsong", "Chapter 1", chapter) == "Dragonsong. Chapter 1."
+
+
+@pytest.mark.parametrize("content", ["{", "{}", '{"chapter":"01-chapter_1","lines":[{}]}'])
+def test_announcement_text_rejects_malformed_timeline(tmp_path: Path, content: str) -> None:
+    chapter = tmp_path / "01-chapter_1.wav"
+    chapter.with_suffix(".timeline.json").write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid chapter timeline"):
+        _announcement_text("Dragonsong", "Chapter 1", chapter)

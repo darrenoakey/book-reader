@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import re
 import subprocess
 import tempfile
@@ -295,6 +296,30 @@ def apply_intro_bed(output_dir: Path) -> None:
         exact.replace(intro_wav)
 
 
+def _announcement_text(title: str, chapter_name: str, chapter_file: Path) -> str:
+    timeline = chapter_file.with_suffix(".timeline.json")
+    if not timeline.exists() and not timeline.is_symlink():
+        return f"{title}. {chapter_name}."
+    try:
+        data = json.loads(timeline.read_text(encoding="utf-8"))
+        lines = data["lines"]
+        if data["chapter"] != chapter_file.stem or not isinstance(lines, list):
+            raise ValueError("invalid chapter or lines")
+        for line in lines:
+            if (not isinstance(line, dict) or type(line.get("index")) is not int
+                    or not isinstance(line.get("speaker"), str) or not isinstance(line.get("text"), str)
+                    or any(type(line.get(key)) not in (int, float)
+                           or not math.isfinite(line[key]) for key in ("start", "end"))
+                    or not 0 <= line["start"] <= line["end"]):
+                raise ValueError("invalid line")
+        first = next((line["text"] for line in lines if line["speaker"] == "narrator"), "")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"Invalid chapter timeline {timeline}: {error}") from error
+    if " ".join(first.split()).casefold() == " ".join(chapter_name.split()).casefold():
+        return f"{title}."
+    return f"{title}. {chapter_name}."
+
+
 # ##################################################################
 # generate all announcements
 # create chime and per-chapter narrator announcement wavs via the TTS engine
@@ -312,7 +337,7 @@ def generate_all_announcements(output_dir: Path, title: str, chapter_files: list
         chapter_name = chapter_file.stem.split("-", 1)[-1].replace("_", " ").title()
         if chapter_name.lower() == "intro":
             continue
-        announce_text = f"{title}. {chapter_name}."
+        announce_text = _announcement_text(title, chapter_name, chapter_file)
         jobs.append(
             {
                 "speaker": "narrator",

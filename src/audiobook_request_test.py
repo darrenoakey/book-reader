@@ -657,3 +657,38 @@ def test_revision_inherits_required_cast_unless_explicitly_overridden(tmp_path):
 def test_worker_resume_eligibility(state, deliver, alive, needed):
     job = {"state": state, "deliver": deliver, "worker_pid": 123, "worker_start_claimed": True}
     assert req.worker_needed(job, alive=alive) is needed
+
+
+# ##################################################################
+# beamer rollout: trusted source classification + per-book eligibility at the real entry point
+def test_beamer_eligible_refused_outside_library_root() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        config = make_config(root)
+        outside = root / "elsewhere"
+        outside.mkdir()
+        epub = outside / "Some Book.epub"
+        epub.write_bytes(b"epub-bytes")
+        assert req._trusted_beamer_source(req.settings(config), epub) is False
+
+
+def test_trusted_beamer_source_accepts_library_books() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        config = make_config(root)
+        book = root / "library" / "Author" / "Book.epub"
+        book.parent.mkdir(parents=True)
+        book.write_bytes(b"epub-bytes")
+        assert req._trusted_beamer_source(req.settings(config), book) is True
+        assert req._trusted_beamer_source(req.settings(config), root / "elsewhere" / "x.epub") is False
+
+
+def test_existing_job_cannot_gain_beamer_eligibility() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        config = make_config(root)
+        make_epub(root / "library" / "Test Author - Test Book.epub", "Test Book", "Test Author")
+        first = req.request("Test Book", "Test Author", start=False, config_path=config)
+        assert first["status"] == "accepted"
+        with pytest.raises(ValueError, match="cannot be added to an existing production"):
+            req.request("Test Book", "Test Author", start=False, config_path=config, beamer_eligible=True)

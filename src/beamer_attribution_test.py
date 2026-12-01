@@ -488,14 +488,12 @@ def test_stop_resume_reuses_both_chapter_caches_zero_repeat_calls(monkeypatch, t
     assert calls["n"] == before, "full resume re-billed cached chunks"
 
 
-def _own_and_hold(cache_dir: str, key: str, hold: float, started, release) -> None:
+def _own_and_hold(cache_dir: str, key: str, release_event, started) -> None:
     config_dir = Path(cache_dir)
     owned = beamer._try_own_chunk(config_dir, key)
     started.put(owned)
     if owned:
-        import time as _time
-
-        _time.sleep(hold)
+        release_event.wait(30)
         beamer._write_chunk(config_dir, key, {"content": "owned-result", "served_model": beamer.MODEL})
         beamer._release_chunk_ownership(config_dir, key)
 
@@ -507,12 +505,16 @@ def test_single_flight_across_processes_no_duplicate_submission(tmp_path):
     key = "deadbeef" * 8
     ctx = multiprocessing.get_context("spawn")
     started: multiprocessing.Queue = ctx.Queue()
-    owner = ctx.Process(target=_own_and_hold, args=(str(cache_dir), key, 2.0, started, None))
+    release = ctx.Event()
+    owner = ctx.Process(target=_own_and_hold, args=(str(cache_dir), key, release, started))
     owner.start()
     assert started.get(timeout=10) is True
-    waiter = ctx.Process(target=_own_and_hold, args=(str(cache_dir), key, 0.0, started, None))
+    waiter = ctx.Process(target=_own_and_hold, args=(str(cache_dir), key, release, started))
     waiter.start()
+    # the owner still holds the marker (released only when the test sets the event), so the
+    # waiter must observe the in-flight chunk and refuse ownership
     assert started.get(timeout=10) is False, "second process must NOT own an in-flight chunk"
+    release.set()
     owner.join(15)
     waiter.join(15)
     record = beamer._read_chunk(cache_dir, key)

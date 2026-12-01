@@ -76,6 +76,7 @@ def resolve_for_admission(beamer_eligible: bool = False, path: Path | None = Non
 def pin(project: Path, mode: str) -> None:
     if mode not in MODES:
         raise ValueError(f"unknown attribution mode {mode!r}")
+    Path(project).mkdir(parents=True, exist_ok=True)
     (Path(project) / PROJECT_FILE).write_text(mode + "\n", encoding="utf-8")
 
 

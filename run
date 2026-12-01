@@ -61,7 +61,7 @@ def command_audiobook(args: argparse.Namespace) -> int:
         return installed
     command = [str(VENV_PYTHON), "-m", "src.audiobook_request"]
     if args.status:
-        if args.author or args.after or args.no_deliver or args.no_start or args.series or args.series_required:
+        if args.author or args.after or args.no_deliver or args.no_start or args.series or args.series_required or args.beamer_eligible:
             print("Request flags cannot be used with --status", file=sys.stderr)
             return 2
         return run_venv([*command, "status", *([args.title] if args.title else [])])
@@ -79,6 +79,8 @@ def command_audiobook(args: argparse.Namespace) -> int:
             command.extend((option, value))
     for name in args.series_required or []:
         command.extend(("--series-required", name))
+    if args.beamer_eligible:
+        command.append("--beamer-eligible")
     if args.no_deliver:
         command.append("--no-deliver")
     if args.no_start:
@@ -397,6 +399,7 @@ def main(argv: list[str]) -> int:
     p_book.add_argument("--series-required", action="append", default=None, help="Character the series contract requires in every volume (repeatable)")
     p_book.add_argument("--no-deliver", action="store_true", help="Publish the verified M4B without iCloud or Books delivery")
     p_book.add_argument("--no-start", action="store_true", help="Record the request without starting its detached worker")
+    p_book.add_argument("--beamer-eligible", action="store_true", help="Attribute dialogue with Beamer via the AgentD3 chat route (source must be inside the configured library root)")
     p_book.set_defaults(func=command_audiobook)
 
     p_nov = sub.add_parser("noveliser", help="Use a finished noveliser project's speaker-attributed script directly (no re-attribution)")

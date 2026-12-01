@@ -267,7 +267,7 @@ def _record_narrator_choice(project: Path, job: dict) -> None:
     path.write_text(text + "\n", encoding="utf-8")
 
 
-def _record_attribution_mode(project: Path, job: dict) -> None:
+def _record_attribution_mode(project: Path, job: dict, config_path: Path | None = None) -> None:
     """Pin the attribution engine at admission beside the production.
 
     An admitted job keeps its mode forever: a later config flip never reroutes an active or
@@ -279,12 +279,30 @@ def _record_attribution_mode(project: Path, job: dict) -> None:
 
     if attribution_mode.pinned(project) is not None:
         return
-    attribution_mode.pin(project, attribution_mode.resolve_for_admission(bool(job.get("beamer_eligible"))))
+    attribution_mode.pin(
+        project, attribution_mode.resolve_for_admission(bool(job.get("beamer_eligible")), config_path)
+    )
 
 
 # ##################################################################
 # request
 # create (or return) the job for one book and make sure a worker owns it
+def _trusted_beamer_source(config: dict[str, Path], source: Path) -> bool:
+    """Trusted source classification for external attribution.
+
+    Beamer sends chapter text to an external route, so eligibility is honored only for
+    sources inside the configured library search root — Darren's own lawful library. A
+    source anywhere else (downloads, temp dirs, unmanaged paths) is refused even when the
+    caller passes beamer_eligible, keeping unpublished/private material off the route.
+    """
+    try:
+        resolved = source.resolve()
+        root = config["library_search_root"].resolve()
+    except OSError:
+        return False
+    return resolved.is_relative_to(root)
+
+
 def request(
     title: str,
     author: str | None = None,
@@ -336,6 +354,11 @@ def request(
                     f"job {work_id} was requested with narrator voice {job.get('narrator_voice')!r}; "
                     "a recast needs a new job rather than mixing narrators in one production"
                 )
+            if beamer_eligible and not job.get("beamer_eligible"):
+                raise ValueError(
+                    f"job {work_id} was admitted without beamer_eligible; "
+                    "external attribution cannot be added to an existing production"
+                )
             if series is not None:
                 if job.get("series") not in (None, series):
                     raise ValueError(f"job {work_id} already belongs to series {job.get('series')!r}")
@@ -348,6 +371,11 @@ def request(
                     job = save_job(config, job, **changes)
         else:
             source = Path(found["source"])
+            if beamer_eligible and not _trusted_beamer_source(config, source):
+                raise ValueError(
+                    f"beamer_eligible refused: source {source} is outside the configured "
+                    "library root; external attribution is limited to the owner's library"
+                )
             book_author = display_author(author, found["authors"])
             job = save_job(
                 config,
@@ -657,7 +685,7 @@ def work(job_id: str, config_path: Path = CONFIG_PATH) -> dict:
                 job = load_job(config, job_id)
                 job = save_job(config, job, worker_pid=os.getpid(), worker_host=os.uname().nodename)
             try:
-                return _work(config, job)
+                return _work(config, job, config_path)
             except BaseException as error:
                 # recording the failure needs the same share that may have just
                 # failed; never let that mask the original error, which still raises
@@ -672,7 +700,7 @@ def work(job_id: str, config_path: Path = CONFIG_PATH) -> dict:
         raise
 
 
-def _work(config: dict[str, Path], job: dict) -> dict:
+def _work(config: dict[str, Path], job: dict, config_path: Path | None = None) -> dict:
     project, publication = Path(job["project"]), Path(job["publication"])
     source = Path(job["source"])
     published_m4b = publication / f"{publication.name}.m4b"
@@ -688,7 +716,7 @@ def _work(config: dict[str, Path], job: dict) -> dict:
         raise ValueError(f"{source} changed since it was requested")
     bind_request(project, source, job["source_sha256"], parent_project)
     _record_narrator_choice(project, job)
-    _record_attribution_mode(project, job)
+    _record_attribution_mode(project, job, config_path)
     if parent_project is not None:
         from src.series_voices import set_series_parent
         from src.tts_engine import engine_name
@@ -858,6 +886,13 @@ def main(argv: list[str]) -> int:
         default=None,
         help="character display name the series contract requires in every volume (repeatable)",
     )
+    p_request.add_argument(
+        "--beamer-eligible",
+        action="store_true",
+        help="attribute this book's dialogue with Beamer via the AgentD3 chat route "
+        "(requires [beamer] enabled; source must be inside the configured library root)",
+    )
+    p_request.add_argument("--config", type=Path, default=CONFIG_PATH)
     p_revision = sub.add_parser("revision", help="create a separate revision of a delivered job")
     p_revision.add_argument("original_job_id")
     p_revision.add_argument("--revision-key", required=True)
@@ -883,6 +918,8 @@ def main(argv: list[str]) -> int:
             series=args.series,
             series_required_characters=args.series_required,
             narrator_voice=args.narrator_voice,
+            beamer_eligible=args.beamer_eligible,
+            config_path=args.config,
         )
         print(json.dumps(result, indent=2))
         return 0 if result["status"] == "accepted" else 2

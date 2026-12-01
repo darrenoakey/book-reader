@@ -14,6 +14,24 @@ PAUSE_AFTER_CHIME_SEC = 0.5
 PAUSE_AFTER_ANNOUNCEMENT_SEC = 1.0
 SAMPLE_RATE = 24000
 AUDIOBOOK_ASSEMBLY_NAME = "audiobook_assembly.json"
+ANNOUNCEMENT_CACHE_VERSION = 1
+AUTHORED_M4B_CACHE_VERSION = 2
+TIMELINE_DURATION_TOLERANCE_SEC = 0.25
+TIMELINE_BOUNDARY_TOLERANCE_SEC = 0.05
+MIN_REMAINING_CHAPTER_SEC = 0.05
+
+_STRUCTURAL_KINDS = ("chapter", "part", "book", "section", "act")
+_NUMBER_WORDS: dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+_ROMAN_PAIRS = (
+    (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
+    (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+)
 
 # instrumental yue2 style prompts for the once-per-book music assets.
 INTRO_BED_STYLE = (
@@ -104,7 +122,7 @@ def _authored_cache_inputs(
     audio_dir = output_dir / "audio"
     receipt = output_dir / "intro_bed_receipt.json"
     return {
-        "version": 1,
+        "version": AUTHORED_M4B_CACHE_VERSION,
         "title": title,
         "author": author,
         "max_chapters": max_chapters,
@@ -113,6 +131,8 @@ def _authored_cache_inputs(
         "music_manifest_sha256": _sha256(output_dir / "music_assets.json"),
         "intro_receipt_sha256": _sha256(receipt) if receipt.is_file() else None,
         "audio": {p.name: _sha256(p) for p in sorted(audio_dir.glob("*.wav")) if p.is_file()},
+        "timelines": {p.name: _sha256(p) for p in sorted(audio_dir.glob("*.timeline.json")) if p.is_file()},
+        "announce_sidecars": {p.name: _sha256(p) for p in sorted(audio_dir.glob("*.announce.json")) if p.is_file()},
     }
 
 
@@ -296,28 +316,230 @@ def apply_intro_bed(output_dir: Path) -> None:
         exact.replace(intro_wav)
 
 
-def _announcement_text(title: str, chapter_name: str, chapter_file: Path) -> str:
+# ##################################################################
+# normalize heading
+# strip outer structural punctuation and collapse whitespace for heading matching
+def _normalize_heading(text: str) -> str:
+    collapsed = " ".join(text.split()).strip(" .,:;-\u2013\u2014")
+    return " ".join(collapsed.split()).casefold()
+
+
+# ##################################################################
+# to roman
+# canonical Roman numeral string used to reject non-numeral letter sequences
+def _to_roman(value: int) -> str:
+    remaining = value
+    parts: list[str] = []
+    for numeral, symbol in _ROMAN_PAIRS:
+        while remaining >= numeral:
+            parts.append(symbol)
+            remaining -= numeral
+    return "".join(parts)
+
+
+# ##################################################################
+# parse heading number
+# parse arabic digits, canonical Roman numerals, or English cardinals (1..99)
+def _parse_heading_number(text: str) -> int | None:
+    cleaned = text.strip().replace("-", " ")
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        num = int(cleaned)
+        return num if 1 <= num <= 999 else None
+    upper = cleaned.upper()
+    if all(ch in _ROMAN_VALUES for ch in upper):
+        total = 0
+        prev = 0
+        for ch in reversed(upper):
+            val = _ROMAN_VALUES[ch]
+            total = total - val if val < prev else total + val
+            prev = val
+        if 1 <= total <= 999 and _to_roman(total) == upper:
+            return total
+    words = cleaned.lower().split()
+    if len(words) == 1 and words[0] in _NUMBER_WORDS:
+        return _NUMBER_WORDS[words[0]]
+    if len(words) == 2 and words[0] in _NUMBER_WORDS and words[1] in _NUMBER_WORDS:
+        tens, ones = _NUMBER_WORDS[words[0]], _NUMBER_WORDS[words[1]]
+        if tens >= 20 and tens % 10 == 0 and 1 <= ones <= 9:
+            return tens + ones
+    return None
+
+
+# ##################################################################
+# parse structural heading
+# extract (kind, number) when a heading is strictly "<kind> <number>"
+def _parse_structural_heading(normalized: str) -> tuple[str, int] | None:
+    parts = normalized.split(None, 1)
+    if len(parts) != 2 or parts[0] not in _STRUCTURAL_KINDS:
+        return None
+    number = _parse_heading_number(parts[1])
+    return (parts[0], number) if number is not None else None
+
+
+# ##################################################################
+# is duplicate structural opening
+# true only when a narrator opening line repeats the chapter heading with no extra text
+def _is_duplicate_structural_opening(text: str, chapter_name: str) -> bool:
+    norm_text = _normalize_heading(text)
+    norm_chapter = _normalize_heading(chapter_name)
+    if not norm_text or not norm_chapter:
+        return False
+    if norm_text == norm_chapter:
+        return True
+    chapter_struct = _parse_structural_heading(norm_chapter)
+    if chapter_struct is None:
+        return False
+    text_struct = _parse_structural_heading(norm_text)
+    if text_struct is not None:
+        return text_struct == chapter_struct
+    if chapter_struct[0] in {"chapter", "part"}:
+        bare_num = _parse_heading_number(norm_text)
+        return bare_num == chapter_struct[1]
+    return False
+
+
+# ##################################################################
+# load chapter timeline
+# validate a chapter's timeline JSON strictly; returns None when absent
+def _load_chapter_timeline(chapter_file: Path) -> list[dict] | None:
     timeline = chapter_file.with_suffix(".timeline.json")
     if not timeline.exists() and not timeline.is_symlink():
-        return f"{title}. {chapter_name}."
+        return None
     try:
         data = json.loads(timeline.read_text(encoding="utf-8"))
         lines = data["lines"]
         if data["chapter"] != chapter_file.stem or not isinstance(lines, list):
             raise ValueError("invalid chapter or lines")
         for line in lines:
-            if (not isinstance(line, dict) or type(line.get("index")) is not int
-                    or not isinstance(line.get("speaker"), str) or not isinstance(line.get("text"), str)
-                    or any(type(line.get(key)) not in (int, float)
-                           or not math.isfinite(line[key]) for key in ("start", "end"))
-                    or not 0 <= line["start"] <= line["end"]):
+            if (
+                not isinstance(line, dict)
+                or type(line.get("index")) is not int
+                or not isinstance(line.get("speaker"), str)
+                or not isinstance(line.get("text"), str)
+                or any(
+                    type(line.get(key)) not in (int, float) or not math.isfinite(line[key])
+                    for key in ("start", "end")
+                )
+                or not 0 <= line["start"] <= line["end"]
+            ):
                 raise ValueError("invalid line")
-        first = next((line["text"] for line in lines if line["speaker"] == "narrator"), "")
+        return lines
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ValueError(f"Invalid chapter timeline {timeline}: {error}") from error
-    if " ".join(first.split()).casefold() == " ".join(chapter_name.split()).casefold():
-        return f"{title}."
+
+
+# ##################################################################
+# duplicate opening trim seconds
+# return the leading duration to skip when a chapter begins with a verified
+# duplicate structural heading, or 0.0 when unverified or non-duplicate
+def duplicate_opening_trim_seconds(
+    chapter_file: Path,
+    chapter_name: str,
+    *,
+    chapter_duration: float | None = None,
+) -> float:
+    if chapter_name.lower() == "intro":
+        return 0.0
+    lines = _load_chapter_timeline(chapter_file)
+    if not lines or len(lines) < 2:
+        return 0.0
+    duration = get_audio_duration(chapter_file) if chapter_duration is None else float(chapter_duration)
+    timeline_end = float(lines[-1]["end"])
+    if abs(timeline_end - duration) > TIMELINE_DURATION_TOLERANCE_SEC:
+        return 0.0
+    trim_end = 0.0
+    expected_start = 0.0
+    idx = 0
+    while idx < len(lines) - 1:
+        line = lines[idx]
+        start = float(line["start"])
+        end = float(line["end"])
+        if (
+            line["index"] != idx
+            or line["speaker"] != "narrator"
+            or abs(start - expected_start) > TIMELINE_BOUNDARY_TOLERANCE_SEC
+            or end <= start
+            or not _is_duplicate_structural_opening(line["text"], chapter_name)
+        ):
+            break
+        trim_end = end
+        expected_start = end
+        idx += 1
+    if trim_end <= 0.0 or trim_end >= duration - MIN_REMAINING_CHAPTER_SEC:
+        return 0.0
+    next_start = float(lines[idx]["start"])
+    if abs(next_start - trim_end) > TIMELINE_BOUNDARY_TOLERANCE_SEC:
+        return 0.0
+    return trim_end
+
+
+# ##################################################################
+# trim chapter start
+# write a sample-accurate trimmed copy of a chapter WAV without mutating source audio
+def _trim_chapter_start(chapter_file: Path, trim_sec: float, output_path: Path) -> Path:
+    cmd = [
+        ffmpeg(),
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(chapter_file),
+        "-af",
+        f"atrim=start={trim_sec:.6f},asetpts=PTS-STARTPTS",
+        "-ar",
+        str(SAMPLE_RATE),
+        "-ac",
+        "1",
+        str(output_path),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg chapter trim failed for {chapter_file.name}: {result.stderr}")
+    return output_path
+
+
+# ##################################################################
+# announcement text
+# always preserve the full "<Title>. <Chapter>." spoken chapter intro
+def _announcement_text(title: str, chapter_name: str, chapter_file: Path | None = None) -> str:
     return f"{title}. {chapter_name}."
+
+
+def _announce_cache_valid(announce_path: Path, announce_text: str) -> bool:
+    if not (announce_path.is_file() and announce_path.stat().st_size >= 100):
+        return False
+    sidecar = announce_path.with_suffix(".json")
+    try:
+        bound = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(bound, dict)
+        and bound.get("version") == ANNOUNCEMENT_CACHE_VERSION
+        and bound.get("speaker") == "narrator"
+        and bound.get("text") == announce_text
+    )
+
+
+def _write_announce_sidecar(announce_path: Path, announce_text: str) -> None:
+    sidecar = announce_path.with_suffix(".json")
+    partial = sidecar.with_suffix(".json.partial")
+    partial.write_text(
+        json.dumps(
+            {
+                "version": ANNOUNCEMENT_CACHE_VERSION,
+                "speaker": "narrator",
+                "text": announce_text,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    partial.replace(sidecar)
 
 
 # ##################################################################
@@ -331,13 +553,15 @@ def generate_all_announcements(output_dir: Path, title: str, chapter_files: list
     generate_chime(chime_path)
     jobs = []
     for chapter_file in chapter_files:
-        announce_path = audio_dir / f"{chapter_file.stem}.announce.wav"
-        if announce_path.exists():
-            continue
         chapter_name = chapter_file.stem.split("-", 1)[-1].replace("_", " ").title()
         if chapter_name.lower() == "intro":
             continue
+        announce_path = audio_dir / f"{chapter_file.stem}.announce.wav"
         announce_text = _announcement_text(title, chapter_name, chapter_file)
+        if _announce_cache_valid(announce_path, announce_text):
+            continue
+        announce_path.unlink(missing_ok=True)
+        announce_path.with_suffix(".json").unlink(missing_ok=True)
         jobs.append(
             {
                 "speaker": "narrator",
@@ -348,6 +572,10 @@ def generate_all_announcements(output_dir: Path, title: str, chapter_files: list
     if jobs:
         print(f"  Generating {len(jobs)} announcements via {tts_engine.engine_name()}...")
         tts_engine.synthesize_jobs(jobs, output_dir)
+        for job in jobs:
+            out_path = Path(job["output_path"])
+            if out_path.is_file() and out_path.stat().st_size >= 100:
+                _write_announce_sidecar(out_path, job["text"])
 
 
 # ##################################################################
@@ -525,7 +753,8 @@ def assemble_m4b(
             chapter_name = chapter_file.stem.split("-", 1)[-1].replace("_", " ").title()
             announce_path = audio_dir / f"{chapter_file.stem}.announce.wav"
             chapter_start = current_time
-            if chime_path.exists() and announce_path.exists():
+            announced = chime_path.exists() and announce_path.exists()
+            if announced:
                 interleaved.append(chime_path)
                 current_time += get_audio_duration(chime_path)
                 interleaved.append(chime_silence_path)
@@ -534,7 +763,20 @@ def assemble_m4b(
                 current_time += get_audio_duration(announce_path)
                 interleaved.append(announce_silence_path)
                 current_time += PAUSE_AFTER_ANNOUNCEMENT_SEC
-            duration = get_audio_duration(chapter_file)
+            raw_duration = get_audio_duration(chapter_file)
+            trim_sec = (
+                duplicate_opening_trim_seconds(chapter_file, chapter_name, chapter_duration=raw_duration)
+                if announced
+                else 0.0
+            )
+            if trim_sec > 0.0:
+                trimmed_path = work_dir / f"{chapter_file.stem}.trimmed.wav"
+                _trim_chapter_start(chapter_file, trim_sec, trimmed_path)
+                chapter_source = trimmed_path
+                duration = get_audio_duration(trimmed_path)
+            else:
+                chapter_source = chapter_file
+                duration = raw_duration
             chapter_info.append(
                 {
                     "title": chapter_name,
@@ -543,7 +785,7 @@ def assemble_m4b(
                     "source": chapter_file.name,
                 }
             )
-            interleaved.append(chapter_file)
+            interleaved.append(chapter_source)
             current_time += duration
             interleaved.append(chapter_silence_path)
             current_time += PAUSE_BETWEEN_CHAPTERS_SEC

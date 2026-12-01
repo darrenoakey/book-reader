@@ -149,3 +149,142 @@ def test_generate_rejects_missing_lyrics_locally(tmp_path: Path, lyrics) -> None
     with pytest.raises(music_gen.MusicGenerationError, match="requires non-empty lyrics; provide authored instrumental assets"):
         music_gen.generate(tmp_path, sid="invalid-empty-lyrics", style="instrumental", lyrics=lyrics, seed=1, kind="bed")
     assert not (tmp_path / "music").exists()
+
+
+def _write_pcm16_wav(path: Path, samples, sr: int = 24000) -> None:
+    import wave
+
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pcm = np.round(np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sr)
+        handle.writeframes(pcm.tobytes())
+
+
+def test_plan_instrumental_trim_waterfills_and_preserves_vocals() -> None:
+    # 15s intro + 5s verse1 + 20s interlude + 5s verse2 + 15s outro -> 50s instrumental capped to 10s
+    plan = music_gen.plan_instrumental_trim(60.0, [(15.0, 20.0), (40.0, 45.0)], max_instrumental_seconds=10.0)
+    assert plan["trimmed"] is True
+    assert plan["original_instrumental_seconds"] == pytest.approx(50.0, abs=0.01)
+    assert plan["kept_instrumental_seconds"] == pytest.approx(10.0, abs=0.05)
+    assert plan["target_duration"] == pytest.approx(20.0, abs=0.05)
+    assert plan["fade_in_sec"] > 0.0
+    assert plan["fade_out_sec"] > 0.0
+
+    # Short natural pauses stay untouched while long solo absorbs the cap.
+    plan_uneven = music_gen.plan_instrumental_trim(
+        48.0, [(2.0, 8.0), (38.0, 46.0)], max_instrumental_seconds=10.0
+    )
+    assert plan_uneven["trimmed"] is True
+    assert plan_uneven["kept_instrumental_seconds"] == pytest.approx(10.0, abs=0.05)
+    assert plan_uneven["fade_in_sec"] == 0.0  # 2s intro kept intact
+    assert plan_uneven["fade_out_sec"] == 0.0  # 2s outro kept intact
+
+    # Already <= 10s instrumental -> untouched.
+    plan_short = music_gen.plan_instrumental_trim(20.0, [(3.0, 10.0), (13.0, 17.0)], max_instrumental_seconds=10.0)
+    assert plan_short["trimmed"] is False
+    assert plan_short["target_duration"] == pytest.approx(20.0)
+
+    # Sung song with no detected vocals -> preserved safely rather than risking lyric loss.
+    plan_no_vocals = music_gen.plan_instrumental_trim(
+        35.0, [], max_instrumental_seconds=10.0, preserve_missing_vocals=True
+    )
+    assert plan_no_vocals["trimmed"] is False
+    assert plan_no_vocals["reason"] == "no_vocals_detected_preserved"
+
+    # Pure instrumental (no lyrics) -> capped to 10s with fade-out.
+    plan_inst_only = music_gen.plan_instrumental_trim(
+        35.0, [], max_instrumental_seconds=10.0, preserve_missing_vocals=False
+    )
+    assert plan_inst_only["trimmed"] is True
+    assert plan_inst_only["target_duration"] == pytest.approx(10.0)
+
+
+def test_detect_vocal_spans_and_derive_versioned_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    import numpy as np
+
+    sr = 24000
+    dur = 36.0
+    t = np.arange(int(dur * sr), dtype=np.float32) / sr
+    # Continuous low instrumental bed + two distinct vocal verses at [10..14] and [22..26].
+    bed = 0.10 * np.sin(2.0 * np.pi * 220.0 * t)
+    vocals = np.zeros_like(t)
+    v1 = (t >= 10.0) & (t < 14.0)
+    v2 = (t >= 22.0) & (t < 26.0)
+    vocals[v1] = 0.45 * np.sin(2.0 * np.pi * 660.0 * t[v1])
+    vocals[v2] = 0.45 * np.sin(2.0 * np.pi * 880.0 * t[v2])
+    mix = bed + vocals
+
+    raw_wav = tmp_path / "music" / "song1234.wav"
+    vocals_wav = tmp_path / "vocals.wav"
+    _write_pcm16_wav(raw_wav, mix, sr)
+    _write_pcm16_wav(vocals_wav, vocals, sr)
+
+    spans = music_gen.detect_vocal_spans(vocals_wav, raw_wav)
+    assert len(spans) == 2
+    assert spans[0][0] == pytest.approx(10.0, abs=0.1)
+    assert spans[0][1] == pytest.approx(14.0, abs=0.1)
+    assert spans[1][0] == pytest.approx(22.0, abs=0.1)
+    assert spans[1][1] == pytest.approx(26.0, abs=0.1)
+
+    calls = {"demucs": 0}
+    vocals_b64 = _b64(vocals_wav.read_bytes())
+
+    class LocalDemucs:
+        def submit(self, job_type, who=None, why=None, **params):
+            assert job_type == music_gen.DEMUCS_JOB_TYPE
+            calls["demucs"] += 1
+            return f"demucs-{calls['demucs']}"
+
+        def status(self, job_id):
+            return {"status": "completed", "result": {"vocals_b64": vocals_b64, "duration_seconds": dur}}
+
+    monkeypatch.setattr(music_gen, "_client", lambda timeout=60: LocalDemucs())
+
+    out_v1 = music_gen.derive_playback_wav(
+        tmp_path, raw_wav, sid="song1234", lyrics="Sing a song", title="Test Ballad", event=lambda _e: None
+    )
+    assert calls["demucs"] == 1
+    assert out_v1.parent == music_gen.derived_cache_dir(tmp_path, version=music_gen.DERIVED_MUSIC_VERSION)
+    meta = json.loads(out_v1.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["version"] == music_gen.DERIVED_MUSIC_VERSION
+    assert meta["plan"]["trimmed"] is True
+    assert meta["plan"]["kept_instrumental_seconds"] <= 10.05
+    # 8s vocals + <=10s instrumental = ~18s (down from 36s)
+    assert 17.5 <= meta["derived_duration"] <= 18.5
+
+    # Second call hits versioned derived cache without calling demucs again.
+    out_v1_again = music_gen.derive_playback_wav(
+        tmp_path, raw_wav, sid="song1234", lyrics="Sing a song", title="Test Ballad", event=lambda _e: None
+    )
+    assert out_v1_again == out_v1
+    assert calls["demucs"] == 1
+
+    # Bumping derived version writes to a separate versioned directory and recomputes.
+    out_v2 = music_gen.derive_playback_wav(
+        tmp_path,
+        raw_wav,
+        sid="song1234",
+        lyrics="Sing a song",
+        title="Test Ballad",
+        version=music_gen.DERIVED_MUSIC_VERSION + 1,
+        event=lambda _e: None,
+    )
+    assert out_v2 != out_v1
+    assert out_v2.parent.name == f"v{music_gen.DERIVED_MUSIC_VERSION + 1}"
+    assert calls["demucs"] == 2
+
+    # Short song (<= 10s total) never calls demucs at all and still writes a versioned derived cache entry.
+    short_wav = tmp_path / "music" / "short1234.wav"
+    _make_tone(short_wav, seconds=3.0, freq=440)
+    out_short = music_gen.derive_playback_wav(
+        tmp_path, short_wav, sid="short1234", lyrics="Short tune", title="Short", event=lambda _e: None
+    )
+    assert out_short.is_file()
+    assert calls["demucs"] == 2

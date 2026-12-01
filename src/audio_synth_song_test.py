@@ -96,3 +96,69 @@ def test_plan_chapter_song_failure_narrates_lyrics(tmp_path: Path, monkeypatch: 
     assert "little queen all golden" in joined
     rows = ledger.entries()
     assert any(r["code"] == "song_generation_failed" for r in rows)
+
+
+def test_plan_chapter_uses_derived_song_and_replaces_stale_line_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import wave
+
+    import numpy as np
+
+    project = _project(tmp_path)
+    script = project / "script" / "01-chapter.jsonl"
+    script.write_text(json.dumps(SONG_LINE) + "\n", encoding="utf-8")
+
+    # Seed a 32s raw song with 12s intro + 6s vocals + 14s outro (26s instrumental -> capped to 10s).
+    sr = 24000
+    dur = 32.0
+    t = np.arange(int(dur * sr), dtype=np.float32) / sr
+    bed = 0.10 * np.sin(2.0 * np.pi * 220.0 * t)
+    vocals = np.zeros_like(t)
+    vm = (t >= 12.0) & (t < 18.0)
+    vocals[vm] = 0.45 * np.sin(2.0 * np.pi * 660.0 * t[vm])
+    mix = bed + vocals
+
+    def write_wav(path: Path, samples: np.ndarray) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pcm = np.round(np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+        with wave.open(str(path), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(sr)
+            handle.writeframes(pcm.tobytes())
+
+    raw_song = music_gen.cache_dir(project) / "abc123def456.wav"
+    write_wav(raw_song, mix)
+    (music_gen.cache_dir(project) / "abc123def456.json").write_text("{}", encoding="utf-8")
+
+    # Pre-seed an unbound legacy line wav (e.g. old untrimmed hardlink before versioning).
+    legacy_line = project / "audio" / ".lines_01-chapter" / "00000.wav"
+    legacy_line.parent.mkdir(parents=True, exist_ok=True)
+    _tone(legacy_line, 32.0)
+
+    vocals_wav = tmp_path / "v.wav"
+    write_wav(vocals_wav, vocals)
+    vocals_b64 = base64.b64encode(vocals_wav.read_bytes()).decode("ascii")
+
+    class LocalDemucs:
+        def submit(self, job_type, who=None, why=None, **params):
+            return "demucs-song-1"
+
+        def status(self, job_id):
+            return {"status": "completed", "result": {"vocals_b64": vocals_b64, "duration_seconds": dur}}
+
+    monkeypatch.setattr(music_gen, "_client", lambda timeout=60: LocalDemucs())
+
+    ledger = RecoveryLedger(project)
+    _wav, line_paths, jobs, line_meta = audio_synth.plan_chapter(
+        script, project / "audio", project / "voices", {"narrator", "menolly"}, ledger
+    )
+    assert jobs == []
+    assert len(line_paths) == 1
+    assert audio_synth.wav_duration(line_paths[0]) == pytest.approx(16.0, abs=0.4)
+    sidecar = json.loads(line_paths[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["derived_version"] == music_gen.DERIVED_MUSIC_VERSION
+    assert sidecar["song_id"] == "abc123def456"
+    assert line_meta[0]["speaker"] == "menolly (song)"

@@ -254,6 +254,33 @@ def test_expectation_reproduces_assembly_timing(built: dict) -> None:
     assert expectation.duration_seconds == pytest.approx(15.1, abs=0.02)
 
 
+def test_expectation_accounts_for_verified_duplicate_opening_trim(tmp_path: Path) -> None:
+    from src.m4b_assemble import assemble_m4b
+
+    project = _project(tmp_path / "trimmed")
+    audio = project / "audio"
+    (audio / "01-chapter_one.timeline.json").write_text(
+        json.dumps(
+            {
+                "chapter": "01-chapter_one",
+                "lines": [
+                    {"index": 0, "speaker": "narrator", "text": "Chapter One\n\n", "start": 0.0, "end": 0.6},
+                    {"index": 1, "speaker": "narrator", "text": "The road began at dawn.", "start": 0.6, "end": 1.5},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m4b = assemble_m4b(project, TITLE, AUTHOR)
+    expectation = expectation_from_audio(audio, title=TITLE, author=AUTHOR, cover=project / "audiobook_cover.jpg")
+    # Chapter One had 0.6s duplicate opening trimmed: 15.1 - 0.6 = 14.5s total.
+    assert expectation.duration_seconds == pytest.approx(14.5, abs=0.05)
+    manifest = write_manifest(project / MANIFEST_NAME, expectation, m4b=m4b)
+    report = verify_audiobook(m4b, manifest, title=TITLE, author=AUTHOR, cover=project / "audiobook_cover.jpg")
+    for check_name in ("m4b_readable", "decode_clean", "duration_parity", "chapter_count_parity", "chapter_order_parity"):
+        assert report.checks[check_name]["ok"], f"{check_name}: {report.checks[check_name]}"
+
+
 def test_expectation_numbers_duplicate_titles(tmp_path: Path) -> None:
     audio = tmp_path / "dup" / "audio"
     audio.mkdir(parents=True)

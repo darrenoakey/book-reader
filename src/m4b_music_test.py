@@ -222,3 +222,35 @@ def test_authored_manifest_symlink_cannot_escape(tmp_path: Path) -> None:
     (project / "music_assets.json").symlink_to(external)
     with pytest.raises(ValueError, match="manifest escapes"):
         m4b_assemble.generate_stinger(project)
+
+
+def test_authored_assembly_cache_invalidates_on_timeline_change(tmp_path: Path) -> None:
+    audio = tmp_path / "audio"
+    audio.mkdir()
+    chapter = audio / "01-chapter_1.wav"
+    announce = audio / "01-chapter_1.announce.wav"
+    bed = tmp_path / "bed.wav"
+    marker = tmp_path / "marker.wav"
+    _tone(chapter, 1.5, 550)
+    _tone(announce, 0.5, 440)
+    _tone(bed, 0.5, 220)
+    _tone(marker, 0.3, 660)
+    _manifest(tmp_path, intro_bed=_asset(bed, tmp_path), chapter_marker=_asset(marker, tmp_path))
+    result = m4b_assemble.assemble_m4b(tmp_path, "Test", "Author")
+    untrimmed_dur = _duration(result)
+    # Adding a verified duplicate-opening timeline must invalidate the authored M4B cache and trim.
+    (audio / "01-chapter_1.timeline.json").write_text(
+        json.dumps(
+            {
+                "chapter": "01-chapter_1",
+                "lines": [
+                    {"index": 0, "speaker": "narrator", "text": "Chapter 1", "start": 0.0, "end": 0.6},
+                    {"index": 1, "speaker": "narrator", "text": "Body line.", "start": 0.6, "end": 1.5},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m4b_assemble.assemble_m4b(tmp_path, "Test", "Author")
+    trimmed_dur = _duration(result)
+    assert untrimmed_dur - trimmed_dur == pytest.approx(0.6, abs=0.1)

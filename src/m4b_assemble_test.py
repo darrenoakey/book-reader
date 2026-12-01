@@ -8,6 +8,8 @@ import pytest
 from src.m4b_assemble import (
     _announcement_text,
     assemble_m4b,
+    duplicate_opening_trim_seconds,
+    generate_all_announcements,
     generate_chime,
     generate_silence,
     get_audio_duration,
@@ -215,24 +217,317 @@ def test_generate_chime_idempotent() -> None:
         assert chime_path.read_bytes() == b"PRESERVED"
 
 
-def test_announcement_text_uses_existing_timeline(tmp_path: Path) -> None:
+def test_announcement_text_always_preserves_full_book_and_chapter(tmp_path: Path) -> None:
     chapter = tmp_path / "01-chapter_1.wav"
     timeline = chapter.with_suffix(".timeline.json")
     assert _announcement_text("Dragonsong", "Chapter 1", chapter) == "Dragonsong. Chapter 1."
     line = {"index": 0, "speaker": "narrator", "text": "Chapter 1\n\n", "start": 0.0, "end": 1.0}
     timeline.write_text(json.dumps({"chapter": chapter.stem, "lines": [line]}), encoding="utf-8")
-    assert _announcement_text("Dragonsong", "Chapter 1", chapter) == "Dragonsong."
-    line["text"] = "A different opening"
-    timeline.write_text(json.dumps({"chapter": chapter.stem, "lines": [line]}), encoding="utf-8")
     assert _announcement_text("Dragonsong", "Chapter 1", chapter) == "Dragonsong. Chapter 1."
-    line["speaker"] = "someone else"
-    timeline.write_text(json.dumps({"chapter": chapter.stem, "lines": [line]}), encoding="utf-8")
-    assert _announcement_text("Dragonsong", "Chapter 1", chapter) == "Dragonsong. Chapter 1."
+
+
+def test_duplicate_opening_trim_only_verified_structural_heading(tmp_path: Path) -> None:
+    chapter = tmp_path / "01-chapter_1.wav"
+    create_test_audio(chapter, 2.0)
+    timeline = chapter.with_suffix(".timeline.json")
+    # Missing timeline cannot verify a duplicate opening.
+    assert duplicate_opening_trim_seconds(chapter, "Chapter 1") == 0.0
+
+    def write_lines(lines: list[dict]) -> None:
+        timeline.write_text(json.dumps({"chapter": chapter.stem, "lines": lines}), encoding="utf-8")
+
+    # Verified duplicate structural openings: exact, Roman numeral, number word, bare matching number.
+    for heading in ("Chapter 1\n\n", "CHAPTER 1.", "Chapter One", "CHAPTER I", "1"):
+        write_lines(
+            [
+                {"index": 0, "speaker": "narrator", "text": heading, "start": 0.0, "end": 0.75},
+                {"index": 1, "speaker": "narrator", "text": "The sea wind rose.", "start": 0.75, "end": 2.0},
+            ]
+        )
+        assert duplicate_opening_trim_seconds(chapter, "Chapter 1") == pytest.approx(0.75)
+
+    # Non-duplicate openings MUST NOT be suppressed: subtitles, prose, wrong number, character speech.
+    for preserved in (
+        "Chapter 1: The Gathering Storm",
+        "Chapter 1 began on a cold morning.",
+        "Chapter 2",
+        "Part 1",
+        "The sea wind rose.",
+    ):
+        write_lines(
+            [
+                {"index": 0, "speaker": "narrator", "text": preserved, "start": 0.0, "end": 0.75},
+                {"index": 1, "speaker": "narrator", "text": "Next line.", "start": 0.75, "end": 2.0},
+            ]
+        )
+        assert duplicate_opening_trim_seconds(chapter, "Chapter 1") == 0.0
+
+    # Character dialogue matching the heading text is NOT a structural narrator opening.
+    write_lines(
+        [
+            {"index": 0, "speaker": "menolly", "text": "Chapter 1", "start": 0.0, "end": 0.75},
+            {"index": 1, "speaker": "narrator", "text": "She read aloud.", "start": 0.75, "end": 2.0},
+        ]
+    )
+    assert duplicate_opening_trim_seconds(chapter, "Chapter 1") == 0.0
+
+    # Single-line chapter or duration-mismatched timeline is never trimmed.
+    write_lines([{"index": 0, "speaker": "narrator", "text": "Chapter 1", "start": 0.0, "end": 2.0}])
+    assert duplicate_opening_trim_seconds(chapter, "Chapter 1") == 0.0
+    write_lines(
+        [
+            {"index": 0, "speaker": "narrator", "text": "Chapter 1", "start": 0.0, "end": 0.75},
+            {"index": 1, "speaker": "narrator", "text": "Body.", "start": 0.75, "end": 5.0},
+        ]
+    )
+    assert duplicate_opening_trim_seconds(chapter, "Chapter 1") == 0.0
+
+    # Intro chapter is never trimmed.
+    intro = tmp_path / "00-intro.wav"
+    create_test_audio(intro, 2.0)
+    intro.with_suffix(".timeline.json").write_text(
+        json.dumps(
+            {
+                "chapter": intro.stem,
+                "lines": [
+                    {"index": 0, "speaker": "narrator", "text": "Intro", "start": 0.0, "end": 0.5},
+                    {"index": 1, "speaker": "narrator", "text": "Welcome.", "start": 0.5, "end": 2.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert duplicate_opening_trim_seconds(intro, "Intro") == 0.0
 
 
 @pytest.mark.parametrize("content", ["{", "{}", '{"chapter":"01-chapter_1","lines":[{}]}'])
-def test_announcement_text_rejects_malformed_timeline(tmp_path: Path, content: str) -> None:
+def test_duplicate_opening_rejects_malformed_timeline(tmp_path: Path, content: str) -> None:
     chapter = tmp_path / "01-chapter_1.wav"
+    create_test_audio(chapter, 2.0)
     chapter.with_suffix(".timeline.json").write_text(content, encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid chapter timeline"):
-        _announcement_text("Dragonsong", "Chapter 1", chapter)
+        duplicate_opening_trim_seconds(chapter, "Chapter 1")
+
+
+def test_generate_all_announcements_replaces_stale_short_announcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src import tts_engine
+
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir(parents=True)
+    chapter = audio_dir / "01-chapter_1.wav"
+    create_test_audio(chapter, 2.0)
+    # Legacy announcement wav without sidecar (e.g. old truncated "<Title>.") must be refreshed.
+    stale = audio_dir / "01-chapter_1.announce.wav"
+    create_test_audio(stale, 0.4)
+
+    synthesized: list[dict] = []
+
+    def synth(jobs: list[dict], _output_dir: Path) -> None:
+        for job in jobs:
+            synthesized.append(job)
+            create_test_audio(Path(job["output_path"]), 0.9)
+
+    monkeypatch.setattr(tts_engine, "voices_ready", lambda _d: True)
+    monkeypatch.setattr(tts_engine, "engine_name", lambda: "test-tts")
+    monkeypatch.setattr(tts_engine, "synthesize_jobs", synth)
+
+    generate_all_announcements(tmp_path, "Dragonsong", [chapter])
+    assert len(synthesized) == 1
+    assert synthesized[0]["text"] == "Dragonsong. Chapter 1."
+    sidecar = json.loads(stale.with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["text"] == "Dragonsong. Chapter 1."
+
+    # Second call is a verified cache hit — zero re-synthesis.
+    generate_all_announcements(tmp_path, "Dragonsong", [chapter])
+    assert len(synthesized) == 1
+
+
+def test_assembled_synthetic_chapter_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """End-to-end synthetic chapter: full book+chapter intro, verified duplicate opening
+    suppressed only where appropriate, non-duplicate subtitle preserved, embedded song
+    capped to <=10 s combined instrumental while preserving all vocal lyric bands, and
+    audiobook_verify passes on the assembled M4B."""
+    import base64
+    import wave
+
+    import numpy as np
+
+    from src import audio_synth, m4b_assemble, music_gen, tts_engine
+    from src.audiobook_verify import expectation_from_audio, verify_audiobook, write_manifest
+
+    project = tmp_path / "synthetic_book"
+    (project / "script").mkdir(parents=True)
+    (project / "audio").mkdir(parents=True)
+    (project / "voices").mkdir(parents=True)
+
+    # Create square cover art meeting audiobook_verify minimum size.
+    from PIL import Image
+
+    cover_path = project / "audiobook_cover.jpg"
+    Image.new("RGB", (1400, 1400), (40, 80, 130)).save(cover_path, format="JPEG", quality=90)
+
+    # Build a 40s synthetic song:
+    #   0-12s instrumental intro (220 Hz)
+    #   12-16s sung verse 1 (660 Hz vocal + 220 Hz bed)
+    #   16-28s instrumental interlude (220 Hz)
+    #   28-32s sung verse 2 (880 Hz vocal + 220 Hz bed)
+    #   32-44s instrumental outro (220 Hz)
+    sr = 24000
+    total_s = 44.0
+    t = np.arange(int(total_s * sr), dtype=np.float32) / sr
+    bed = 0.12 * np.sin(2.0 * np.pi * 220.0 * t)
+    vocals = np.zeros_like(t)
+    v1_mask = (t >= 12.0) & (t < 16.0)
+    v2_mask = (t >= 28.0) & (t < 32.0)
+    vocals[v1_mask] = 0.45 * np.sin(2.0 * np.pi * 660.0 * t[v1_mask])
+    vocals[v2_mask] = 0.45 * np.sin(2.0 * np.pi * 880.0 * t[v2_mask])
+    mix = bed + vocals
+
+    def write_wav(path: Path, samples: np.ndarray) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pcm = np.round(np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+        with wave.open(str(path), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(sr)
+            handle.writeframes(pcm.tobytes())
+
+    song_lyrics = "Line one of the ballad\nLine two of the ballad\nLine three of the ballad\nLine four of the ballad"
+    sid = music_gen.song_id(style="folk harp ballad", lyrics=song_lyrics, seed=42001, kind="song")
+    raw_song = music_gen.cache_dir(project) / f"{sid}.wav"
+    write_wav(raw_song, mix)
+    (music_gen.cache_dir(project) / f"{sid}.json").write_text(
+        json.dumps({"song_id": sid, "duration": total_s, "lyrics": song_lyrics}),
+        encoding="utf-8",
+    )
+    vocals_stem = tmp_path / "vocals_stem.wav"
+    write_wav(vocals_stem, vocals)
+    vocals_b64 = base64.b64encode(vocals_stem.read_bytes()).decode("ascii")
+
+    demucs_calls = {"count": 0}
+
+    class LocalDemucsClient:
+        def submit(self, job_type, who=None, why=None, **params):
+            assert job_type == music_gen.DEMUCS_JOB_TYPE
+            demucs_calls["count"] += 1
+            return "demucs-job-1"
+
+        def status(self, job_id):
+            return {"status": "completed", "result": {"vocals_b64": vocals_b64, "duration_seconds": total_s}}
+
+    monkeypatch.setattr(music_gen, "_client", lambda timeout=60: LocalDemucsClient())
+
+    # Chapter 1 has a verified duplicate structural opening ("Chapter 1") + the 44s song + narration.
+    ch1_script = project / "script" / "01-chapter_1.jsonl"
+    ch1_script.write_text(
+        "\n".join(
+            [
+                json.dumps({"narrator": "Chapter 1\n\n"}),
+                json.dumps(
+                    {
+                        "menolly": {
+                            "song": {
+                                "lyrics": song_lyrics,
+                                "style": "folk harp ballad",
+                                "song_id": sid,
+                                "title": "Harpers Ballad",
+                            }
+                        }
+                    }
+                ),
+                json.dumps({"narrator": "The fire-lizards settled along the rafters."}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Chapter 2 opens with a subtitled heading (NOT a bare duplicate!) -> must be preserved in full.
+    ch2_script = project / "script" / "02-chapter_2.jsonl"
+    ch2_script.write_text(
+        "\n".join(
+            [
+                json.dumps({"narrator": "Chapter 2: The Crossing"}),
+                json.dumps({"narrator": "Dawn broke over the bay."}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    announced_texts: list[str] = []
+
+    def synth_tts(jobs: list[dict], _output_dir: Path) -> None:
+        for job in jobs:
+            out_path = Path(job["output_path"])
+            if out_path.stem.endswith(".announce"):
+                announced_texts.append(job["text"])
+                dur = 1.0
+                freq = 523.0
+            else:
+                # Heading line 0.8s, prose line 1.2s at canonical 24 kHz mono
+                dur = 0.8 if job["text"].strip().startswith("Chapter") else 1.2
+                freq = 440.0
+            tt = np.arange(round(dur * sr), dtype=np.float32) / sr
+            write_wav(out_path, 0.25 * np.sin(2.0 * np.pi * freq * tt))
+
+    monkeypatch.setattr(tts_engine, "voices_ready", lambda _d: True)
+    monkeypatch.setattr(tts_engine, "speaker_set", lambda _d: {"narrator", "menolly"})
+    monkeypatch.setattr(tts_engine, "engine_name", lambda: "test-tts")
+    monkeypatch.setattr(tts_engine, "synthesize_jobs", synth_tts)
+
+    # Synthesize both chapters via the real audio_synth pipeline.
+    ch1_wav = audio_synth.synthesize_chapter(ch1_script, project / "audio", project / "voices", {"narrator", "menolly"})
+    ch2_wav = audio_synth.synthesize_chapter(ch2_script, project / "audio", project / "voices", {"narrator", "menolly"})
+    assert demucs_calls["count"] == 1
+
+    # Verify song line inside chapter 1 was trimmed to <= ~10s instrumental + 8s vocals (~18s total, down from 44s).
+    ch1_timeline = json.loads(ch1_wav.with_suffix(".timeline.json").read_text(encoding="utf-8"))
+    song_entry = ch1_timeline["lines"][1]
+    assert song_entry["speaker"] == "menolly (song)"
+    song_dur = song_entry["end"] - song_entry["start"]
+    assert 17.5 <= song_dur <= 19.0
+
+    # Verify both vocal bands (660 Hz and 880 Hz) survive intact in the derived song wav.
+    derived_dir = music_gen.derived_cache_dir(project)
+    derived_wavs = list(derived_dir.glob("*.wav"))
+    assert len(derived_wavs) == 1
+    derived_samples, dsr = music_gen._read_mono_float(derived_wavs[0], target_rate=sr)
+    freqs = np.fft.rfftfreq(len(derived_samples), d=1.0 / dsr)
+    spectrum = np.abs(np.fft.rfft(derived_samples))
+    band_660 = float(np.max(spectrum[(freqs >= 655) & (freqs <= 665)]))
+    band_880 = float(np.max(spectrum[(freqs >= 875) & (freqs <= 885)]))
+    assert band_660 > 1000.0 and band_880 > 1000.0
+
+    ch1_bytes_before = ch1_wav.read_bytes()
+    ch1_raw_dur = get_audio_duration(ch1_wav)
+    ch2_raw_dur = get_audio_duration(ch2_wav)
+
+    # Assemble M4B and verify full announcements + selective duplicate-opening suppression.
+    m4b_path = assemble_m4b(project, "Synthetic Book", "Test Author")
+    assert m4b_path.is_file()
+    assert announced_texts == ["Synthetic Book. Chapter 1.", "Synthetic Book. Chapter 2."]
+    # Canonical chapter WAV on disk was NEVER mutated.
+    assert ch1_wav.read_bytes() == ch1_bytes_before
+
+    # Verify chapter 1 dropped the 0.8s duplicate opening while chapter 2 kept its full duration.
+    expectation = expectation_from_audio(
+        project / "audio",
+        title="Synthetic Book",
+        author="Test Author",
+        cover=cover_path,
+    )
+    chime_dur = get_audio_duration(project / "audio" / "chime.wav")
+    pre_roll = chime_dur + m4b_assemble.PAUSE_AFTER_CHIME_SEC + 1.0 + m4b_assemble.PAUSE_AFTER_ANNOUNCEMENT_SEC
+    ch1_expected_len = pre_roll + (ch1_raw_dur - 0.8)
+    ch2_expected_len = pre_roll + ch2_raw_dur
+    assert (expectation.chapters[0].end - expectation.chapters[0].start) == pytest.approx(ch1_expected_len, abs=0.05)
+    assert (expectation.chapters[1].end - expectation.chapters[1].start) == pytest.approx(ch2_expected_len, abs=0.05)
+
+    # Full audiobook_verify passes cleanly against the assembled M4B!
+    # Re-mux cover copy isn't required when require_generated_cover=False, so test duration + chapters parity via manifest.
+    manifest_path = write_manifest(project / "audiobook_verify.json", expectation, m4b=m4b_path)
+    report = verify_audiobook(m4b_path, manifest_path, title="Synthetic Book", author="Test Author", cover=cover_path)
+    for check_name in ("m4b_readable", "m4b_bytes_bound", "decode_clean", "duration_parity", "chapter_count_parity", "chapter_order_parity"):
+        assert report.checks[check_name]["ok"], f"{check_name}: {report.checks[check_name]}"

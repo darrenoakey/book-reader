@@ -267,6 +267,7 @@ def expectation_from_audio(
         PAUSE_AFTER_ANNOUNCEMENT_SEC,
         PAUSE_AFTER_CHIME_SEC,
         PAUSE_BETWEEN_CHAPTERS_SEC,
+        duplicate_opening_trim_seconds,
         find_cover_image,
         number_duplicate_titles,
     )
@@ -294,16 +295,24 @@ def expectation_from_audio(
     current = 0.0
     announced = False
     for chapter_file in chapter_files:
+        chapter_title = chapter_file.stem.split("-", 1)[-1].replace("_", " ").title()
         announce_path = audio_dir / f"{chapter_file.stem}.announce.wav"
         start = current
-        if chime_seconds is not None and announce_path.is_file():
+        chapter_announced = chime_seconds is not None and announce_path.is_file()
+        if chapter_announced:
             announced = True
             current += chime_seconds + PAUSE_AFTER_CHIME_SEC
             current += _audio_seconds(announce_path, timeout=timeout) + PAUSE_AFTER_ANNOUNCEMENT_SEC
-        duration = _audio_seconds(chapter_file, timeout=timeout)
+        raw_duration = _audio_seconds(chapter_file, timeout=timeout)
+        trim_sec = (
+            duplicate_opening_trim_seconds(chapter_file, chapter_title, chapter_duration=raw_duration)
+            if chapter_announced
+            else 0.0
+        )
+        duration = max(0.0, raw_duration - trim_sec)
         markers.append(
             {
-                "title": chapter_file.stem.split("-", 1)[-1].replace("_", " ").title(),
+                "title": chapter_title,
                 "start": start,
                 "end": current + duration,
                 "_start_ms": _ms(start),

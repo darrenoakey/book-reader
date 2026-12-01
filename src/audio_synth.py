@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -188,10 +189,41 @@ def _plan_song_line(
             wav_path = None
 
     if wav_path is not None:
+        playback_wav = wav_path
+        derived_version = music_gen.DERIVED_MUSIC_VERSION
+        try:
+            playback_wav = music_gen.derive_playback_wav(
+                output_dir,
+                wav_path,
+                sid=sid,
+                lyrics=lyrics,
+                title=title,
+            )
+        except music_gen.MusicGenerationError as error:
+            ledger.record(
+                "audio",
+                f"{script_path.name}:{line_number}",
+                "song_instrumental_trim_failed",
+                f"yue2 song {title!r} instrumental trim unavailable; keeping raw song: {error}",
+                severity="warning",
+                evidence={"song_id": sid, "title": title, "chapter": chapter_name},
+                checkpoint={"chapter": chapter_name, "line": line_number},
+            )
+            playback_wav = wav_path
+            derived_version = 0
+        playback_sha = _sha256_file(playback_wav)
         line_path = work_dir / f"{sub_idx:05d}.wav"
-        if not (line_path.exists() and line_path.stat().st_size >= 100):
+        if not _song_line_cache_valid(line_path, sid, derived_version, playback_sha):
             line_path.parent.mkdir(parents=True, exist_ok=True)
-            os.link(wav_path, line_path)
+            line_path.unlink(missing_ok=True)
+            line_path.with_suffix(".json").unlink(missing_ok=True)
+            try:
+                os.link(playback_wav, line_path)
+            except OSError:
+                import shutil
+
+                shutil.copyfile(playback_wav, line_path)
+            _write_song_line_sidecar(line_path, sid, derived_version, playback_sha)
         line_paths.append(line_path)
         line_meta.append(
             {
@@ -351,6 +383,49 @@ def plan_chapter(
             "script_no_usable_lines", f"script has no usable lines: {script_path.name}", {"script": script_path.name}
         )
     return chapter_wav, line_paths, jobs, line_meta
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _song_line_cache_valid(line_path: Path, sid: str, derived_version: int, playback_sha: str) -> bool:
+    if not (line_path.is_file() and line_path.stat().st_size >= 100):
+        return False
+    sidecar = line_path.with_suffix(".json")
+    try:
+        bound = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(bound, dict)
+        and bound.get("song_id") == sid
+        and bound.get("derived_version") == derived_version
+        and bound.get("derived_sha256") == playback_sha
+        and _sha256_file(line_path) == playback_sha
+    )
+
+
+def _write_song_line_sidecar(line_path: Path, sid: str, derived_version: int, playback_sha: str) -> None:
+    sidecar = line_path.with_suffix(".json")
+    partial = sidecar.with_suffix(".json.partial")
+    partial.write_text(
+        json.dumps(
+            {
+                "song_id": sid,
+                "derived_version": derived_version,
+                "derived_sha256": playback_sha,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    partial.replace(sidecar)
 
 
 # ##################################################################

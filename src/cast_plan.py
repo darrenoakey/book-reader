@@ -658,6 +658,49 @@ async def build_cast_plan_sectioned(
             except ValueError as error:
                 last_error = error
                 print(f"  cast plan section {start // SECTION_CHARACTERS + 1} attempt {attempt} invalid: {error}")
+        if normalized is None and len(section) > 2:
+            # systematic omission (the model keeps dropping the same identities from an
+            # 8-character section): halve the section so it can attend to every identity.
+            # Deterministic — the same split happens on every run — and bounded: a
+            # 2-character section that still fails closes the plan.
+            print(
+                f"  cast plan section {start // SECTION_CHARACTERS + 1} failed after "
+                f"{SECTION_MAX_ATTEMPTS} attempts ({last_error}); splitting {len(section)} -> halves"
+            )
+            for half_start in (0, len(section) // 2):
+                half = section[half_start : half_start + max(1, len(section) // 2)]
+                if not half:
+                    continue
+                half_prompt = _section_prompt(half, story_context, relations_text)
+                half_known = {row["id"] for row in half}
+                half_normalized = None
+                half_error: ValueError | None = None
+                for attempt in range(1, SECTION_MAX_ATTEMPTS + 1):
+                    raw_text = (
+                        await ask(
+                            half_prompt,
+                            temperature=0.2,
+                            max_tokens=section_max_tokens(len(half)),
+                            root=cache_root,
+                            timeout=request_timeout,
+                        )
+                    ).strip()
+                    try:
+                        raw = parse_plan(raw_text)
+                        half_normalized = normalize_plan(raw, half_known, half)
+                        break
+                    except ValueError as error:
+                        half_error = error
+                        print(f"  cast plan half-section attempt {attempt} invalid: {error}")
+                if half_normalized is None:
+                    raise ValueError(
+                        f"cast plan half-section failed after {SECTION_MAX_ATTEMPTS} attempts: {half_error}"
+                    )
+                for char_id, entry in half_normalized["characters"].items():
+                    raw_entry = raw.get("characters", {}).get(char_id, {}) if isinstance(raw.get("characters"), dict) else {}
+                    entry["origin_hint"] = str(raw_entry.get("origin_hint") or "").strip()[:120]
+                section_plans.append(half_normalized["characters"])
+            continue
         if normalized is None:
             raise ValueError(
                 f"cast plan section {start // SECTION_CHARACTERS + 1} failed after "

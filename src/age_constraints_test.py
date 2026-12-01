@@ -212,3 +212,38 @@ def test_overlapping_same_book_evidence_is_kept() -> None:
     out = explicit_age_constraints(items, "b")
     assert len(out["wren"]) == 2, "overlapping evidence is simultaneous and must be kept"
     assert all("timeline_superseded" not in entry for entry in out["wren"])
+
+
+def test_edge_contradicting_explicit_stated_age_is_dropped() -> None:
+    # sharra: explicit stated mid-20s (23-26); parent_of brekke (43-46) would require 57-106.
+    # The stated age is direct evidence; the parent edge (mis-extracted from a baking quote)
+    # is dropped with a soft note instead of failing the book.
+    characters = {
+        "sharra": {"name": "x", "gender": "female", "age_band": "young_adult", "approx_age": "mid 20s",
+                   "accent": "unknown", "vocal_size": "medium", "distinct_from": [], "accent_source": "individual", "evidence": []},
+        "brekke": {"name": "x", "gender": "female", "age_band": "adult", "approx_age": "43-46",
+                   "accent": "unknown", "vocal_size": "medium", "distinct_from": [], "accent_source": "individual", "evidence": []},
+    }
+    edges = [{"a": "sharra", "rel": "parent_of", "b": "brekke"}]
+    explicit = explicit_age_constraints(
+        {"sharra": [{"kind": "age", "book": "b", "chapter": "17-chapter_xvi.txt", "quote": "my brother's Lord Holder", "fact": "mid-20s"}]},
+        "b",
+    )
+    violations = check(characters, edges, explicit)
+    hard_violations = [v for v in violations if not v.soft]
+    assert hard_violations == [], f"explicit stated age must outrank the edge constraint: {hard_violations}"
+    soft = [v for v in violations if v.soft]
+    assert len(soft) == 1 and soft[0].kind == "edge_superseded"
+
+
+def test_edge_consistent_with_explicit_age_still_enforced() -> None:
+    # a normal parent/child edge with no explicit-evidence conflict is still enforced
+    characters = {
+        "mother": {"name": "x", "gender": "female", "age_band": "older", "approx_age": "80",
+                   "accent": "unknown", "vocal_size": "medium", "distinct_from": [], "accent_source": "individual", "evidence": []},
+        "child": {"name": "x", "gender": "female", "age_band": "teen", "approx_age": "14",
+                  "accent": "unknown", "vocal_size": "medium", "distinct_from": [], "accent_source": "individual", "evidence": []},
+    }
+    edges = [{"a": "mother", "rel": "parent_of", "b": "child"}]
+    violations = check(characters, edges, {})
+    assert len([v for v in violations if not v.soft]) == 1

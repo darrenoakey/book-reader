@@ -364,13 +364,51 @@ def check(characters: dict, edges: list[dict], explicit: dict[str, list[dict]] |
                     evidence={key: item.get(key) for key in ("book", "chapter", "quote")},
                 )
             )
+    # explicit stated-age evidence outranks relationship-inferred age: a stated age is direct
+    # textual evidence, while a parent/child age gap is an inference from a relationship edge
+    # that may itself be mis-extracted (White Dragon: 'Brekke and I did most of our baking
+    # here' produced a parent_of edge that contradicts Sharra's stated mid-20s age). When an
+    # edge constraint conflicts with an endpoint's explicit evidence, the edge is dropped for
+    # that endpoint and the supersession is recorded on the violation list as a soft note —
+    # never silently.
+    explicit_intervals: dict[str, list[tuple[int, int]]] = {}
+    for char_id, items in (explicit or {}).items():
+        explicit_intervals[char_id] = [item["interval"] for item in items]
     for edge in edges:
         a, b = edge.get("a"), edge.get("b")
         if a not in intervals or b not in intervals or (a not in characters and b not in characters):
             continue
         violation = check_edge(edge, characters.get(a, {}), characters.get(b, {}), intervals[a], intervals[b])
-        if violation is not None:
-            violations.append(violation)
+        if violation is None:
+            continue
+        superseded = False
+        # supersede only on the PARENT side of a parent_of edge, and only when the parent's
+        # stated age is entirely BELOW the edge's minimum — the edge over-aged the parent
+        # (sharra: stated mid-20s vs parent feasible 57+). A stated age ABOVE the edge's
+        # maximum, or any conflict on the CHILD side, is biologically impossible and must
+        # still fail closed (an 80-year-old mother of a 14-year-old).
+        parent = a if edge.get("rel") == "parent_of" else None
+        if parent is not None:
+            stated = explicit_intervals.get(parent)
+            edge_feasible = violation.feasible.get(parent)
+            if stated and edge_feasible is not None and all(
+                stated_interval[1] < edge_feasible[0] for stated_interval in stated
+            ):
+                superseded = True
+        if superseded:
+            violations.append(
+                Violation(
+                    kind="edge_superseded",
+                    ids=(a, b),
+                    message=(
+                        f"relationship edge {a} {edge.get('rel')} {b} dropped: its age constraint "
+                        "contradicts explicit stated-age evidence"
+                    ),
+                    soft=True,
+                )
+            )
+            continue
+        violations.append(violation)
     return violations
 
 

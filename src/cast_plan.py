@@ -511,6 +511,7 @@ def plan_max_tokens(cast_size: int) -> int:
 # The merged plan then passes through the exact same normalize/validate canon as a one-shot
 # plan, so a sectioned plan is indistinguishable downstream and fails closed the same way.
 SECTION_CHARACTERS = 8
+SECTION_MAX_ATTEMPTS = 3
 SECTION_PLAN_VERSION = 2
 
 
@@ -634,19 +635,34 @@ async def build_cast_plan_sectioned(
     for start in range(0, len(rows), SECTION_CHARACTERS):
         section = rows[start : start + SECTION_CHARACTERS]
         prompt = _section_prompt(section, story_context, relations_text)
-        raw_text = (
-            await ask(
-                prompt,
-                temperature=0.2,
-                max_tokens=section_max_tokens(len(section)),
-                root=cache_root,
-                timeout=request_timeout,
-            )
-        ).strip()
-        raw = parse_plan(raw_text)
         section_known = {row["id"] for row in section}
-        section_rows = section
-        normalized = normalize_plan(raw, section_known, section_rows)
+        # a section answer that is malformed or drops/invents identities is retried on the
+        # same bounded prompt (the model is nondeterministic across attempts); after
+        # SECTION_MAX_ATTEMPTS the section fails closed and no plan is persisted.
+        normalized = None
+        last_error: ValueError | None = None
+        for attempt in range(1, SECTION_MAX_ATTEMPTS + 1):
+            raw_text = (
+                await ask(
+                    prompt,
+                    temperature=0.2,
+                    max_tokens=section_max_tokens(len(section)),
+                    root=cache_root,
+                    timeout=request_timeout,
+                )
+            ).strip()
+            try:
+                raw = parse_plan(raw_text)
+                normalized = normalize_plan(raw, section_known, section)
+                break
+            except ValueError as error:
+                last_error = error
+                print(f"  cast plan section {start // SECTION_CHARACTERS + 1} attempt {attempt} invalid: {error}")
+        if normalized is None:
+            raise ValueError(
+                f"cast plan section {start // SECTION_CHARACTERS + 1} failed after "
+                f"{SECTION_MAX_ATTEMPTS} attempts: {last_error}"
+            )
         for char_id, entry in normalized["characters"].items():
             raw_entry = raw.get("characters", {}).get(char_id, {}) if isinstance(raw.get("characters"), dict) else {}
             entry["origin_hint"] = str(raw_entry.get("origin_hint") or "").strip()[:120]

@@ -542,3 +542,35 @@ def test_small_cast_keeps_one_shot_path(monkeypatch, tmp_path: Path) -> None:
     plan = asyncio.run(build_cast_plan(project, cast, story_context="A harbour town."))
     assert len(prompts) == 1, "small cast must keep the single one-shot call"
     assert plan["sectioned"] is False
+
+
+def test_section_retry_recovers_from_dropped_identity(monkeypatch, tmp_path: Path) -> None:
+    cast = _big_cast(17)
+    project = _write_project(tmp_path, cast)
+    attempts = {"n": 0}
+
+    async def answer(prompt: str, **kwargs) -> str:
+        attempts["n"] += 1
+        data = json.loads(_section_answer(prompt))
+        if attempts["n"] == 1:
+            data["characters"].pop(next(iter(data["characters"])))  # first section attempt drops one
+        return json.dumps(data)
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    plan = asyncio.run(build_cast_plan(project, cast, story_context="A harbour town."))
+    assert set(plan["characters"]) == set(cast)
+    assert attempts["n"] == 4, f"expected 3 section calls + 1 retry, got {attempts['n']}"
+
+
+def test_section_fails_closed_after_bounded_attempts(monkeypatch, tmp_path: Path) -> None:
+    cast = _big_cast(17)
+    project = _write_project(tmp_path, cast)
+
+    async def answer(prompt: str, **kwargs) -> str:
+        data = json.loads(_section_answer(prompt))
+        data["characters"].pop(next(iter(data["characters"])))
+        return json.dumps(data)
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    with pytest.raises(ValueError, match="failed after 3 attempts"):
+        asyncio.run(build_cast_plan(project, cast, story_context="A harbour town."))

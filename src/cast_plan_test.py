@@ -424,3 +424,121 @@ def test_cast_plan_forwards_timeout_to_main_request() -> None:
     assert len(calls) == 1
     assert any(kw.arg == "timeout" and isinstance(kw.value, ast.Name)
                and kw.value.id == "request_timeout" for kw in calls[0].keywords)
+
+
+# ##################################################################
+# sectioned cast plan (large casts): bounded sections, deterministic merge, canon validation
+def _big_cast(size: int) -> dict:
+    return {
+        f"char_{index:02d}": {
+            "name": f"Character {index}",
+            "bio": f"Raised in Hold {index % 3}. Speaks plainly.",
+            "gender": "female" if index % 2 else "male",
+        }
+        for index in range(size)
+    }
+
+
+def _section_answer(prompt: str) -> str:
+    # deterministic per-section answer: every ### <id> in the prompt gets a profile whose
+    # origin_hint matches its Hold, so the merge must rebuild 3 cohorts
+    characters = {}
+    for line in prompt.splitlines():
+        if line.startswith("### "):
+            char_id = line.split("### ", 1)[1].split(" ", 1)[0]
+            index = int(char_id.split("_")[1])
+            characters[char_id] = {
+                "gender": "female" if index % 2 else "male",
+                "age_band": "adult",
+                "approx_age": None,
+                "accent": "British English" if index % 3 == 0 else "unknown",
+                "vocal_size": "medium",
+                "distinct_from": [],
+                "origin_hint": f"hold {index % 3}",
+                "evidence": [{"fact": "raised in a hold", "source": "bio"}],
+            }
+    return json.dumps({"characters": characters})
+
+
+def test_sectioned_plan_merges_deterministically_and_validates(monkeypatch, tmp_path: Path) -> None:
+    cast = _big_cast(17)  # > SECTION_CHARACTERS * 2 -> sectioned path
+    project = _write_project(tmp_path, cast)
+    calls = {"n": 0}
+
+    async def answer(prompt: str, **kwargs) -> str:
+        calls["n"] += 1
+        assert kwargs.get("max_tokens", 0) <= 8192, "section call exceeded its bounded budget"
+        return _section_answer(prompt)
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    plan = asyncio.run(build_cast_plan(project, cast, story_context="A harbour town."))
+    assert calls["n"] == 3, f"17 characters in sections of 8 must be 3 calls, got {calls['n']}"
+    assert set(plan["characters"]) == set(cast)
+    assert plan["sectioned"] is True
+    # cohorts rebuilt from origin hints: 3 holds, each with >1 member
+    assert len(plan["cohorts"]) == 3
+    for cohort in plan["cohorts"]:
+        assert cohort["kind"] == "upbringing"
+        assert len(cohort["members"]) >= 2
+    # canon validation passed (build_cast_plan raises on problems); spot-check coherence
+    for cohort in plan["cohorts"]:
+        accents = {
+            plan["characters"][m]["accent"]
+            for m in cohort["members"]
+            if m not in set(cohort.get("accent_exceptions", []))
+        }
+        assert len(accents) <= 1, f"cohort {cohort['id']} accent incoherent: {accents}"
+
+
+def test_sectioned_plan_fails_closed_on_missing_identity(monkeypatch, tmp_path: Path) -> None:
+    cast = _big_cast(17)
+    project = _write_project(tmp_path, cast)
+
+    async def answer(prompt: str, **kwargs) -> str:
+        data = json.loads(_section_answer(prompt))
+        data["characters"].pop(next(iter(data["characters"])))  # drop one identity
+        return json.dumps(data)
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    with pytest.raises(ValueError, match="identity mismatch|missing identities"):
+        asyncio.run(build_cast_plan(project, cast, story_context="A harbour town."))
+
+
+def test_sectioned_plan_rejects_duplicate_identity_across_sections(monkeypatch, tmp_path: Path) -> None:
+    cast = _big_cast(17)
+    project = _write_project(tmp_path, cast)
+
+    async def answer(prompt: str, **kwargs) -> str:
+        data = json.loads(_section_answer(prompt))
+        # inject an identity from ANOTHER section into this one
+        data["characters"]["char_00"] = dict(next(iter(data["characters"].values())))
+        return json.dumps(data)
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    with pytest.raises(ValueError, match="duplicate identity|unknown identities"):
+        asyncio.run(build_cast_plan(project, cast, story_context="A harbour town."))
+
+
+def test_small_cast_keeps_one_shot_path(monkeypatch, tmp_path: Path) -> None:
+    cast = _big_cast(9)  # <= SECTION_CHARACTERS * 2 -> one-shot
+    project = _write_project(tmp_path, cast)
+    prompts = []
+
+    async def answer(prompt: str, **kwargs) -> str:
+        prompts.append(prompt)
+        return json.dumps({
+            "characters": {
+                cid: {
+                    "gender": "unknown", "age_band": "unknown", "approx_age": None,
+                    "accent": "unknown", "vocal_size": "unknown", "distinct_from": [],
+                    "accent_source": "individual", "evidence": [],
+                }
+                for cid in cast
+            },
+            "cohorts": [],
+        })
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    plan = asyncio.run(build_cast_plan(project, cast, story_context="A harbour town."))
+    assert len(prompts) == 1, "small cast must keep the single one-shot call"
+    assert plan["sectioned"] is False

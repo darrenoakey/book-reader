@@ -499,6 +499,163 @@ def plan_max_tokens(cast_size: int) -> int:
 
 
 # ##################################################################
+# sectioned cast plan
+# A whole-cast one-shot plan for a large cast (Dragonsong/White Dragon: ~50 characters,
+# ~50k output tokens) cannot fit the 300s request budget on the local backup model — the
+# request times out mid-generation and the unbounded retry loop starves every other job on
+# the single local slot. Sectioning keeps the SAME per-character semantics and the SAME
+# downstream document shape: the cast is split into deterministic sections of
+# SECTION_CHARACTERS, each section is planned with an identical prompt (plus a per-character
+# origin hint used only for cohort assembly), and the sections are merged deterministically:
+# characters are unioned, cohorts are rebuilt by grouping identical normalized origin hints.
+# The merged plan then passes through the exact same normalize/validate canon as a one-shot
+# plan, so a sectioned plan is indistinguishable downstream and fails closed the same way.
+SECTION_CHARACTERS = 8
+SECTION_PLAN_VERSION = 2
+
+
+def section_max_tokens(section_size: int) -> int:
+    return max(4096, 1000 * section_size)
+
+
+def _section_prompt(rows: list[dict], story_context: str, relations_text: str) -> str:
+    story = (story_context or "").strip()
+    if len(story) > 4000:
+        story = story[:4000]
+    cast_text = _cast_block(rows)
+    return f"""You are the casting director for an audiobook. Design voice profiles for THIS SECTION of the cast (part of a whole-book plan built in bounded sections).
+
+STORY CONTEXT (whole-book premise, shared by everyone):
+{story or "(none supplied)"}
+{relations_text}
+CAST SECTION (each entry: importer context where supplied, then character bio):
+{cast_text}
+
+For EVERY character in this section decide:
+- "gender": male | female | nonbinary | unknown — only from pronouns/descriptions/importer context. NEVER from a name.
+- "age_band": child | teen | young_adult | adult | middle_aged | older | unknown — from stated age or documented cues (era, occupation, life stage). War/young-sounding settings alone do NOT imply young. If nothing supports an age, use unknown.
+- "approx_age": short string ("mid 30s") or null.
+- "accent": the accent they speak with NOW, e.g. "American English", "British English (South London)", "Italian-accented English". Use importer context first, then bio, then setting cues. "unknown" only if no evidence exists.
+- "vocal_size": light | medium | rich | unknown — perceived vocal size/depth (a large heavyset man is usually rich; a small frail elder light).
+- "distinct_from": list of other character ids in THIS SECTION whose voices must sound clearly different from this one (same gender/accent peers first).
+- "origin_hint": a short normalized label for the character's FORMATIVE speech community (where they grew up / were raised), e.g. "half-circle sea hold", "fort weyr", "southern continent"; "unknown" only if no evidence exists. This label is used to assemble accent cohorts across sections, so reuse the SAME wording for characters who share an upbringing.
+- "evidence": list {{"fact": "...", "source": "metadata|bio|setting|inferred"}} — every profile fact above must appear here with the best source you have. Race/ethnicity may be recorded as evidence ONLY; it must never determine gender, pitch, accent, or vocal_size.
+
+Rules:
+- Use ONLY the evidence given. Missing evidence = "unknown", never a guess. Do NOT infer any demographic from a character's NAME or from race/ethnicity.
+- Keep narrator gender/age/accent only if evidence exists; otherwise unknown (no default narrator voice).
+
+Output ONLY valid JSON, no markdown:
+{{
+  "characters": {{
+    "<char_id>": {{
+      "gender": "...", "age_band": "...", "approx_age": null, "accent": "...",
+      "vocal_size": "...", "distinct_from": [], "origin_hint": "...",
+      "evidence": [{{"fact": "...", "source": "metadata"}}]
+    }}
+  }}
+}}"""
+
+
+def _merge_sections(section_plans: list[dict], rows: list[dict]) -> dict:
+    """Deterministic merge of section results into the one-shot plan shape.
+
+    Characters are unioned (identity set must equal the cast exactly — a section that omits
+    or invents an identity fails closed here, not downstream). Cohorts are rebuilt by
+    grouping characters whose normalized origin_hint matches; the cohort accent is the most
+    common explicit (non-unknown) accent among members, else unknown. distinct_from lists
+    are unioned across sections.
+    """
+    known = {row["id"] for row in rows}
+    characters: dict[str, dict] = {}
+    hints: dict[str, str] = {}
+    for plan in section_plans:
+        for char_id, entry in plan.items():
+            if char_id in characters:
+                raise ValueError(f"sectioned cast plan: duplicate identity {char_id!r} across sections")
+            characters[char_id] = entry
+            hint = str(entry.pop("origin_hint", "") or "").strip().lower()
+            hints[char_id] = " ".join(hint.split())
+    missing = sorted(known - set(characters))
+    extra = sorted(set(characters) - known)
+    if missing or extra:
+        detail = []
+        if missing:
+            detail.append(f"missing identities: {missing}")
+        if extra:
+            detail.append(f"unknown identities: {extra}")
+        raise ValueError("sectioned cast plan identity mismatch — " + "; ".join(detail))
+    groups: dict[str, list[str]] = {}
+    for char_id in sorted(characters):
+        hint = hints.get(char_id, "")
+        if hint and hint != "unknown":
+            groups.setdefault(hint, []).append(char_id)
+    cohorts: list[dict] = []
+    for hint, members in sorted(groups.items()):
+        if len(members) < 2:
+            continue
+        accents = [characters[m]["accent"] for m in members if characters[m]["accent"] != "unknown"]
+        accent = max(sorted(set(accents)), key=accents.count) if accents else "unknown"
+        cohorts.append(
+            {
+                "id": "_".join(members[:3])[:80],
+                "kind": "upbringing",
+                "members": members,
+                "accent": accent,
+                "basis": f"shared formative speech community: {hint}",
+            }
+        )
+        for member in members:
+            if characters[member]["accent_source"] == "individual" and characters[member]["accent"] == "unknown":
+                characters[member]["accent_source"] = "cohort"
+    return {"characters": characters, "cohorts": cohorts}
+
+
+async def build_cast_plan_sectioned(
+    project: Path,
+    characters: dict,
+    contexts: dict[str, str],
+    stated: dict,
+    story_context: str,
+    relations_text: str,
+    cache_root: Path | str | None,
+    request_timeout: float,
+) -> dict:
+    """Plan a large cast in bounded sections with deterministic merge.
+
+    Every section is an independent bounded request (section_max_tokens), so no single call
+    can monopolize the local model slot for the whole book. Sections run sequentially in
+    deterministic sorted order; the merge and every downstream validation are identical to
+    the one-shot path.
+    """
+    rows = cast_input(characters, contexts, stated)
+    rows = sorted(rows, key=lambda row: row["id"])
+    section_plans: list[dict] = []
+    for start in range(0, len(rows), SECTION_CHARACTERS):
+        section = rows[start : start + SECTION_CHARACTERS]
+        prompt = _section_prompt(section, story_context, relations_text)
+        raw_text = (
+            await ask(
+                prompt,
+                temperature=0.2,
+                max_tokens=section_max_tokens(len(section)),
+                root=cache_root,
+                timeout=request_timeout,
+            )
+        ).strip()
+        raw = parse_plan(raw_text)
+        section_known = {row["id"] for row in section}
+        section_rows = section
+        normalized = normalize_plan(raw, section_known, section_rows)
+        for char_id, entry in normalized["characters"].items():
+            raw_entry = raw.get("characters", {}).get(char_id, {}) if isinstance(raw.get("characters"), dict) else {}
+            entry["origin_hint"] = str(raw_entry.get("origin_hint") or "").strip()[:120]
+        section_plans.append(normalized["characters"])
+    merged = _merge_sections(section_plans, rows)
+    return merged
+
+
+# ##################################################################
 # parsing / normalization
 # Native schema mode constrains live model output to valid JSON. Recorded
 # legacy answers remain replayable; malformed legacy bytes are not accepted.
@@ -789,25 +946,38 @@ async def build_cast_plan(
     relations = relationships.load(project)
     edges = relationships.plan_edges(relations, set(characters))
     explicit = age_constraints.explicit_age_constraints(relations.get("evidence", {}), relations.get("book") or project.name)
-    prompt = build_prompt(
-        cast_input(characters, contexts, stated), story_context, _relations_block(edges, explicit, relations)
-    )
-    if len(prompt) > MAX_PROMPT_CHARS:
-        raise ValueError(
-            f"cast plan prompt {len(prompt)} chars exceeds bound {MAX_PROMPT_CHARS}; "
-            "reduce source context"
+    relations_text = _relations_block(edges, explicit, relations)
+    if len(characters) > SECTION_CHARACTERS * 2 and cache_root is None:
+        # large live cast: bounded sections so no single call can exceed the request budget
+        # on the local backup model; small casts and all recorded replays keep the one-shot
+        # path byte-for-byte.
+        plan = await build_cast_plan_sectioned(
+            project, characters, contexts, stated, story_context, relations_text, cache_root, request_timeout
         )
-    raw_text = (await ask(
-        prompt,
-        temperature=0.2,
-        max_tokens=plan_max_tokens(len(characters)),
-        root=cache_root,
-        response_schema=CAST_PLAN_SCHEMA if cache_root is None else None,
-        timeout=request_timeout,
-    )).strip()
-    raw = parse_plan(raw_text)
-    known = set(characters)
-    plan = normalize_plan(raw, known, cast_input(characters, contexts, stated))
+        plan["characters"] = {
+            char_id: {k: v for k, v in entry.items() if k != "origin_hint"}
+            for char_id, entry in plan["characters"].items()
+        }
+        raw_text = ""
+        prompt = ""
+    else:
+        prompt = build_prompt(cast_input(characters, contexts, stated), story_context, relations_text)
+        if len(prompt) > MAX_PROMPT_CHARS:
+            raise ValueError(
+                f"cast plan prompt {len(prompt)} chars exceeds bound {MAX_PROMPT_CHARS}; "
+                "reduce source context"
+            )
+        raw_text = (await ask(
+            prompt,
+            temperature=0.2,
+            max_tokens=plan_max_tokens(len(characters)),
+            root=cache_root,
+            response_schema=CAST_PLAN_SCHEMA if cache_root is None else None,
+            timeout=request_timeout,
+        )).strip()
+        raw = parse_plan(raw_text)
+        known = set(characters)
+        plan = normalize_plan(raw, known, cast_input(characters, contexts, stated))
     apply_stated_voice(plan, stated)
     apply_narrator_profile(plan)
     resolve_cohort_accents(plan)
@@ -821,6 +991,7 @@ async def build_cast_plan(
         "fingerprint": plan_fingerprint(characters, contexts, story_context, relations, stated),
         "story_context": story_context,
         "prompt_chars": len(prompt),
+        "sectioned": len(characters) > SECTION_CHARACTERS * 2 and cache_root is None,
         "characters": plan["characters"],
         "cohorts": plan["cohorts"],
         "relationships": plan["relationships"],

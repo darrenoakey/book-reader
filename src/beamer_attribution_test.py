@@ -491,11 +491,11 @@ def test_stop_resume_reuses_both_chapter_caches_zero_repeat_calls(monkeypatch, t
 def _own_and_hold(cache_dir: str, key: str, release_event, started) -> None:
     config_dir = Path(cache_dir)
     owned = beamer._try_own_chunk(config_dir, key)
-    started.put(owned)
-    if owned:
+    started.put(owned is not None)
+    if owned is not None:
         release_event.wait(30)
         beamer._write_chunk(config_dir, key, {"content": "owned-result", "served_model": beamer.MODEL})
-        beamer._release_chunk_ownership(config_dir, key)
+        beamer._release_chunk_ownership(config_dir, key, owned)
 
 
 def test_single_flight_across_processes_no_duplicate_submission(tmp_path):
@@ -531,5 +531,127 @@ def test_stale_inflight_marker_is_reclaimed(tmp_path):
 
     old = 1_000_000.0
     _os.utime(marker, (old, old))
-    assert beamer._try_own_chunk(cache_dir, key) is True
-    beamer._release_chunk_ownership(cache_dir, key)
+    token = beamer._try_own_chunk(cache_dir, key)
+    assert token is not None
+    beamer._release_chunk_ownership(cache_dir, key, token)
+
+
+# ##################################################################
+# claim-through-publish regression proofs (root review of 96f6ee9)
+def test_two_callers_through_real_wrapper_exactly_one_call(tmp_path):
+    """Two threads run partition_chapter_beamer on the SAME chapter concurrently. The first
+    caller's publication is paused mid-write; the second must wait and reuse the result —
+    exactly one provider call, both get the correct script."""
+    calls = {"n": 0}
+    publish_gate = threading.Event()
+    real_write = beamer._write_chunk
+
+    def slow_write(cache_dir, key, record):
+        publish_gate.wait(30)  # pause publication until the test releases it
+        real_write(cache_dir, key, record)
+
+    def counting_chat(config, user_msg, system=SYSTEM_PROMPT):
+        calls["n"] += 1
+        return beamer.BeamerResult(
+            content=_jsonl_response(), served_model=beamer.MODEL, latency_ms=1.0,
+            input_tokens=1, output_tokens=1, attempts=1,
+        )
+
+    import src.beamer_attribution as beamer_mod
+
+    original_write = beamer_mod._write_chunk
+    original_chat = beamer_mod.beamer_chat
+    beamer_mod._write_chunk = slow_write
+    beamer_mod.beamer_chat = counting_chat
+    config = _config(tmp_path)
+    cache_dir = tmp_path / "cache"
+    results: list[list[tuple[str, str]]] = []
+    errors: list[BaseException] = []
+
+    def run():
+        try:
+            results.append(partition_chapter_beamer(FIXTURE, _characters(), config, None, cache_dir, None))
+        except (beamer.BeamerError, ValueError, OSError) as error:
+            errors.append(error)
+
+    try:
+        first = threading.Thread(target=run)
+        first.start()
+        # wait until the first caller is inside the paused publication (claim held, no result)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if list((cache_dir / "chunks").glob("*.inflight")) and calls["n"] == 1:
+                break
+            time.sleep(0.05)
+        second = threading.Thread(target=run)
+        second.start()
+        time.sleep(0.5)  # let the second caller reach the wait
+        publish_gate.set()
+        first.join(30)
+        second.join(30)
+    finally:
+        beamer_mod._write_chunk = original_write
+        beamer_mod.beamer_chat = original_chat
+    assert not errors, f"unexpected errors: {errors}"
+    assert calls["n"] == 1, f"expected exactly one provider call, got {calls['n']}"
+    assert len(results) == 2
+    for lines in results:
+        assert "".join(p for _, p in lines) == FIXTURE
+
+
+def test_waiter_timeout_cannot_call_or_unlink_owners_claim(tmp_path):
+    """A waiter whose wait expires while the rightful owner still holds the claim must fail
+    bounded WITHOUT calling the provider and WITHOUT unlinking the owner's marker."""
+    calls = {"n": 0}
+
+    def counting_chat(config, user_msg, system=SYSTEM_PROMPT):
+        calls["n"] += 1
+        return beamer.BeamerResult(
+            content=_jsonl_response(), served_model=beamer.MODEL, latency_ms=1.0,
+            input_tokens=1, output_tokens=1, attempts=1,
+        )
+
+    import src.beamer_attribution as beamer_mod
+    from src.scriptor_attribution import clip_previous, select_characters, user_message
+
+    original_chat = beamer_mod.beamer_chat
+    beamer_mod.beamer_chat = counting_chat
+    try:
+        config = _config(tmp_path)
+        cache_dir = tmp_path / "cache"
+        # pre-hold the EXACT chunk key the wrapper will compute for this chapter's passage
+        start, end = beamer_mod.passage_bounds(FIXTURE)[0]
+        raw = FIXTURE[start:end]
+        user_msg = user_message(select_characters(_characters(), raw, []), clip_previous([]), raw.strip())
+        key = beamer_mod._chunk_key(beamer.MODEL, SYSTEM_PROMPT, user_msg)
+        key_holder = beamer_mod._try_own_chunk(cache_dir, key)
+        assert key_holder is not None
+        # the waiter's wait must expire fast: the wrapper bounds _await_chunk by
+        # config.timeout_seconds + 60, so a 1s timeout keeps the proof under ~70s; the
+        # owner's marker stays fresh (held by this test), so the wait expires with no result.
+        tiny = beamer.BeamerConfig(
+            model=beamer.MODEL, max_in_flight=5, timeout_seconds=1, locks_dir=config.locks_dir
+        )
+        with pytest.raises(beamer.BeamerError, match="still owned|failing bounded"):
+            partition_chapter_beamer(FIXTURE, _characters(), tiny, None, cache_dir, None)
+        assert calls["n"] == 0, "waiter must not call the provider without ownership"
+        # the rightful owner's claim must still be intact
+        marker = beamer_mod._inflight_path(cache_dir, key)
+        assert marker.is_file(), "waiter unlinked the rightful owner's claim"
+        assert marker.read_text().split()[0] == key_holder
+        beamer_mod._release_chunk_ownership(cache_dir, key, key_holder)
+        assert not marker.exists()
+    finally:
+        beamer_mod.beamer_chat = original_chat
+
+
+def test_release_only_removes_own_claim(tmp_path):
+    """A stale token can never remove someone else's marker."""
+    cache_dir = tmp_path / "cache"
+    key = "a" * 64
+    token = beamer._try_own_chunk(cache_dir, key)
+    assert token is not None
+    beamer._release_chunk_ownership(cache_dir, key, "someone-else-123")
+    assert beamer._inflight_path(cache_dir, key).is_file()
+    beamer._release_chunk_ownership(cache_dir, key, token)
+    assert not beamer._inflight_path(cache_dir, key).exists()

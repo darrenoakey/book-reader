@@ -311,10 +311,14 @@ def _inflight_path(cache_dir: Path, key: str) -> Path:
     return _chunks_dir(cache_dir) / f"{key}.inflight"
 
 
-def _try_own_chunk(cache_dir: Path, key: str) -> bool:
+def _try_own_chunk(cache_dir: Path, key: str) -> str | None:
+    """Take single-flight ownership of one chunk. Returns the ownership token on success,
+    None when another process holds a live claim. The token is written into the marker so a
+    release can only ever remove the caller's OWN claim."""
     chunks = _chunks_dir(cache_dir)
     chunks.mkdir(parents=True, exist_ok=True)
     marker = _inflight_path(cache_dir, key)
+    token = f"{os.getpid()}-{time.monotonic_ns()}"
     try:
         fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
@@ -325,14 +329,22 @@ def _try_own_chunk(cache_dir: Path, key: str) -> bool:
         if age > INFLIGHT_STALE_SECONDS:
             marker.unlink(missing_ok=True)
             return _try_own_chunk(cache_dir, key)
-        return False
+        return None
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(f"{os.getpid()} {time.time()}\n")
-    return True
+        stream.write(f"{token} {time.time()}\n")
+    return token
 
 
-def _release_chunk_ownership(cache_dir: Path, key: str) -> None:
-    _inflight_path(cache_dir, key).unlink(missing_ok=True)
+def _release_chunk_ownership(cache_dir: Path, key: str, token: str) -> None:
+    """Remove the marker only when it still carries THIS owner's token; a stale-reclaim or a
+    sibling's fresh claim is never unlinked by someone else."""
+    marker = _inflight_path(cache_dir, key)
+    try:
+        content = marker.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    if content.split()[0] == token:
+        marker.unlink(missing_ok=True)
 
 
 def _await_chunk(cache_dir: Path, key: str, timeout_seconds: float) -> dict | None:
@@ -376,33 +388,54 @@ def partition_chapter_beamer(
         user_msg = user_message(listed, clip_previous(history[-10:]), raw.strip())
         key = _chunk_key(config.model, SYSTEM_PROMPT, user_msg)
         cached = _read_chunk(cache_dir, key) if cache_dir else None
-        if cached is None and cache_dir and not _try_own_chunk(cache_dir, key):
-            # another process owns this exact chunk right now: wait for its result rather
-            # than duplicating the submission (single-flight, no double billing)
-            cached = _await_chunk(cache_dir, key, config.timeout_seconds + 60)
+        token: str | None = None
+        if cached is None and cache_dir:
+            token = _try_own_chunk(cache_dir, key)
+            if token is None:
+                # another process owns this exact chunk right now: wait for its result rather
+                # than duplicating the submission (single-flight, no double billing)
+                cached = _await_chunk(cache_dir, key, config.timeout_seconds + 60)
+                if cached is None:
+                    # the owner's claim ended without a result (crash or failure): take
+                    # ownership ourselves, then RE-READ after acquiring — a sibling may have
+                    # published between our wait expiring and our acquire landing.
+                    token = _try_own_chunk(cache_dir, key)
+                    if token is None:
+                        raise BeamerError(
+                            f"chunk {key[:12]} is still owned by another process after waiting; "
+                            "failing bounded rather than risking a duplicate submission"
+                        )
+                    cached = _read_chunk(cache_dir, key)
         if cached is not None:
             content = cached["content"]
             meta = {k: v for k, v in cached.items() if k != "content"}
             from_cache = True
-        else:
+            if token is not None and cache_dir:
+                # we acquired ownership but the result was already published: nothing to do,
+                # just drop our claim
+                _release_chunk_ownership(cache_dir, key, token)
+                token = None
+        if cached is None:
             try:
                 with ceiling:
                     outcome = beamer_chat(config, user_msg)
-            finally:
+                content = outcome.content
+                meta = {
+                    "served_model": outcome.served_model,
+                    "latency_ms": outcome.latency_ms,
+                    "input_tokens": outcome.input_tokens,
+                    "output_tokens": outcome.output_tokens,
+                    "attempts": outcome.attempts,
+                    "retry_after_seen": outcome.retry_after_seen,
+                }
+                from_cache = False
                 if cache_dir:
-                    _release_chunk_ownership(cache_dir, key)
-            content = outcome.content
-            meta = {
-                "served_model": outcome.served_model,
-                "latency_ms": outcome.latency_ms,
-                "input_tokens": outcome.input_tokens,
-                "output_tokens": outcome.output_tokens,
-                "attempts": outcome.attempts,
-                "retry_after_seen": outcome.retry_after_seen,
-            }
-            from_cache = False
-            if cache_dir:
-                _write_chunk(cache_dir, key, {"content": content, **meta})
+                    # publish BEFORE releasing the claim, so a waiter never sees the
+                    # no-marker/no-result window
+                    _write_chunk(cache_dir, key, {"content": content, **meta})
+            finally:
+                if token is not None and cache_dir:
+                    _release_chunk_ownership(cache_dir, key, token)
         if receipts_path:
             write_receipt(
                 receipts_path,

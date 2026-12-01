@@ -267,7 +267,48 @@ def explicit_age_constraints(
                     "earlier": earlier,
                 }
             )
-    return out
+    return _collapse_timeline_constraints(out)
+
+
+def _collapse_timeline_constraints(out: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    """A character who ages DURING one book (Jaxom: 14 in chapter 5, early 20s in chapter 11,
+    early 30s in chapter 20) produces disjoint same-book intervals that no single casting age
+    can satisfy. Those constraints are timeline-ordered, not simultaneous: the binding
+    constraint is the LATEST chapter's evidence (the age the voice grows into). Superseded
+    earlier items are dropped from enforcement but recorded on the surviving item for
+    provenance. Overlapping same-book evidence is simultaneous and kept unchanged, so a
+    genuinely contradictory same-time statement still fails closed."""
+    collapsed: dict[str, list[dict]] = {}
+    for char_id, items in out.items():
+        by_book: dict[str, list[dict]] = {}
+        for entry in items:
+            by_book.setdefault(entry["book"], []).append(entry)
+        kept: list[dict] = []
+        for book_items in by_book.values():
+            intervals = [entry["interval"] for entry in book_items]
+            simultaneous = all(
+                _overlap(first, second)
+                for index, first in enumerate(intervals)
+                for second in intervals[index + 1 :]
+            )
+            if simultaneous or len(book_items) == 1:
+                kept.extend(book_items)
+                continue
+
+            def chapter_order(entry: dict) -> tuple:
+                match = re.match(r"(\d+)", str(entry.get("chapter") or ""))
+                return (0, int(match.group(1))) if match else (1, 0)
+
+            latest_entry = max(book_items, key=chapter_order)
+            latest = dict(latest_entry)
+            latest["timeline_superseded"] = [
+                {"chapter": entry.get("chapter"), "quote": entry.get("quote"), "interval": entry["interval"]}
+                for entry in book_items
+                if entry is not latest_entry
+            ]
+            kept.append(latest)
+        collapsed[char_id] = kept
+    return collapsed
 
 
 def _overlap(first: tuple[int, int], second: tuple[int, int]) -> bool:

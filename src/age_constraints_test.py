@@ -180,3 +180,35 @@ def test_relation_lines_carry_the_relatives_planned_age() -> None:
     }
     assert relation_lines(characters, PARENT, "mother_x") == ["mother of teen_y (teen, about early teens)"]
     assert relation_lines(characters, PARENT, "teen_y") == ["daughter of mother_x (middle_aged, about 40s-50s)"]
+
+
+def test_disjoint_same_book_evidence_collapses_to_latest_chapter() -> None:
+    # Jaxom ages during the book: 14 in ch5, early 20s in ch11, early 30s in ch20.
+    # No single casting age satisfies all three; the binding constraint is the latest
+    # chapter's evidence, with the superseded items recorded for provenance.
+    items = {
+        "jaxom": [
+            {"kind": "age", "book": "b", "chapter": "05-chapter_iv.txt", "quote": "not yet fifteen", "fact": "not yet fifteen"},
+            {"kind": "age", "book": "b", "chapter": "11-chapter_x.txt", "quote": "young Lord Jaxom", "fact": "early 20s"},
+            {"kind": "age", "book": "b", "chapter": "20-chapter_xx.txt", "quote": "raced to Ruth", "fact": "early 30s"},
+        ]
+    }
+    out = explicit_age_constraints(items, "b")
+    assert len(out["jaxom"]) == 1
+    [binding] = out["jaxom"]
+    assert binding["chapter"] == "20-chapter_xx.txt"
+    assert binding["interval"] == (30, 33)
+    assert len(binding["timeline_superseded"]) == 2
+    assert {s["chapter"] for s in binding["timeline_superseded"]} == {"05-chapter_iv.txt", "11-chapter_x.txt"}
+
+
+def test_overlapping_same_book_evidence_is_kept() -> None:
+    items = {
+        "wren": [
+            {"kind": "age", "book": "b", "chapter": "01-chapter_i.txt", "quote": "not yet fifteen", "fact": "not yet fifteen"},
+            {"kind": "age", "book": "b", "chapter": "03-chapter_iii.txt", "quote": "fourteen", "fact": "fourteen"},
+        ]
+    }
+    out = explicit_age_constraints(items, "b")
+    assert len(out["wren"]) == 2, "overlapping evidence is simultaneous and must be kept"
+    assert all("timeline_superseded" not in entry for entry in out["wren"])

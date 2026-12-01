@@ -1157,14 +1157,32 @@ async def enforce_age_coherence(plan: dict, cache_root: Path | str | None = None
         if not targets:
             raise ValueError("cast plan age incoherent: " + "; ".join(v.message for v in hard))
         print(f"  cast plan ages incoherent for {targets}; re-asking once: " + "; ".join(v.message for v in hard))
-        answer_text = (await ask(
-            age_repair_prompt(plan, targets, hard),
-            temperature=0.2,
-            max_tokens=2048,
-            root=cache_root,
-            response_schema=AGE_REPAIR_SCHEMA if cache_root is None else None,
-        )).strip()
-        repairs = _apply_age_answer(plan, targets, parse_plan(answer_text))
+        if cache_root is None:
+            # live: one bounded call PER TARGET in deterministic sorted order — a single
+            # whole-plan repair with ~10 violating characters exceeds what the local backup
+            # model can produce correctly in one answer (White Dragon), while a
+            # one-character prompt is small enough to answer exactly.
+            repairs: list[dict] = []
+            for target in sorted(targets):
+                target_violations = [v for v in hard if target in v.ids]
+                answer_text = (await ask(
+                    age_repair_prompt(plan, [target], target_violations),
+                    temperature=0.2,
+                    max_tokens=1024,
+                    root=cache_root,
+                    response_schema=AGE_REPAIR_SCHEMA,
+                )).strip()
+                repairs.extend(_apply_age_answer(plan, [target], parse_plan(answer_text)))
+        else:
+            # recorded replays keep the original single whole-plan repair byte-for-byte
+            answer_text = (await ask(
+                age_repair_prompt(plan, targets, hard),
+                temperature=0.2,
+                max_tokens=2048,
+                root=cache_root,
+                response_schema=None,
+            )).strip()
+            repairs = _apply_age_answer(plan, targets, parse_plan(answer_text))
         for repair in repairs:
             repair["violations"] = [v.message for v in hard if repair["id"] in v.ids]
         violations = age_constraints.check(characters, edges, explicit)

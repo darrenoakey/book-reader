@@ -143,3 +143,27 @@ def test_real_plan_carries_relationships_and_is_bound_to_them(tmp_path: Path) ->
     relationships.write(project, _document("Hesta, her mother"))
     assert plan_is_stale(project, CAST)
     assert persisted["fingerprint"] != plan_fingerprint(CAST, {}, "A small fishing village.", relationships.load(project))
+
+
+def test_live_repair_is_per_target_in_sorted_order(monkeypatch) -> None:
+    # two violating characters -> two separate bounded calls, sorted, each repairing its own
+    plan = _plan("80", "older")
+    plan["characters"]["wren_father"] = _row("male", "older", "85")
+    plan["relationships"] = [EDGE, {"a": "wren_father", "rel": "parent_of", "b": "wren"}]
+    prompts: list[str] = []
+
+    repairs_by_call = iter([
+        {"characters": {"wren_father": {"age_band": "middle_aged", "approx_age": "50"}}},
+        {"characters": {"wren_mother": {"age_band": "middle_aged", "approx_age": "45"}}},
+    ])
+
+    async def answer(prompt: str, **kwargs) -> str:
+        prompts.append(prompt)
+        return json.dumps(next(repairs_by_call))
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    verdict = asyncio.run(enforce_age_coherence(plan, None))
+    assert verdict["status"] == "repaired"
+    assert len(prompts) == 2, f"expected one call per target, got {len(prompts)}"
+    assert {r["id"] for r in verdict["repairs"]} == {"wren_mother", "wren_father"}
+    assert validate_plan(plan) == []

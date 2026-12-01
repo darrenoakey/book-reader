@@ -167,3 +167,31 @@ def test_live_repair_is_per_target_in_sorted_order(monkeypatch) -> None:
     assert len(prompts) == 2, f"expected one call per target, got {len(prompts)}"
     assert {r["id"] for r in verdict["repairs"]} == {"wren_mother", "wren_father"}
     assert validate_plan(plan) == []
+
+
+def test_live_repair_rejects_out_of_range_answer_and_reasks(monkeypatch) -> None:
+    plan = _plan("80", "older")
+    calls = {"n": 0}
+
+    async def answer(prompt: str, **kwargs) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return json.dumps({"characters": {"wren_mother": {"age_band": "older", "approx_age": "80"}}})  # still out of range
+        return json.dumps({"characters": {"wren_mother": {"age_band": "middle_aged", "approx_age": "45"}}})
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    verdict = asyncio.run(enforce_age_coherence(plan, None))
+    assert verdict["status"] == "repaired"
+    assert calls["n"] == 2, f"out-of-range answer must be re-asked, got {calls['n']} calls"
+    assert plan["characters"]["wren_mother"]["approx_age"] == "45"
+
+
+def test_live_repair_fails_closed_after_persistent_out_of_range(monkeypatch) -> None:
+    plan = _plan("80", "older")
+
+    async def answer(prompt: str, **kwargs) -> str:
+        return json.dumps({"characters": {"wren_mother": {"age_band": "older", "approx_age": "80"}}})
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    with pytest.raises(ValueError, match="outside feasible|age incoherent"):
+        asyncio.run(enforce_age_coherence(plan, None))

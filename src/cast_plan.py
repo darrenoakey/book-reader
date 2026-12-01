@@ -1145,6 +1145,24 @@ def _apply_age_answer(plan: dict, targets: list[str], answer: dict) -> list[dict
     return repairs
 
 
+AGE_REPAIR_MAX_ATTEMPTS = 3
+
+
+def _age_answer_in_range(row: dict, feasible: tuple[int, int] | None) -> bool:
+    """The repaired age must intersect the violation's feasible interval — an answer outside
+    it can never satisfy the re-check, so it is rejected before being applied."""
+    if feasible is None:
+        return True
+    age_band = str(row.get("age_band") or "")
+    approx_age = row.get("approx_age")
+    try:
+        lo, hi = age_constraints.age_interval(str(approx_age) if approx_age else None, age_band)
+    except (TypeError, ValueError):
+        return False
+    f_lo, f_hi = feasible
+    return lo <= f_hi and hi >= f_lo
+
+
 async def enforce_age_coherence(plan: dict, cache_root: Path | str | None = None) -> dict:
     """Check, re-ask once for the violating ids, re-check; raise on what remains."""
     characters, edges, explicit = plan["characters"], plan.get("relationships", []), plan.get("age_evidence", {})
@@ -1161,18 +1179,42 @@ async def enforce_age_coherence(plan: dict, cache_root: Path | str | None = None
             # live: one bounded call PER TARGET in deterministic sorted order — a single
             # whole-plan repair with ~10 violating characters exceeds what the local backup
             # model can produce correctly in one answer (White Dragon), while a
-            # one-character prompt is small enough to answer exactly.
+            # one-character prompt is small enough to answer exactly. Each answer is
+            # validated against the violation's machine-readable feasible range BEFORE it is
+            # applied; an out-of-range answer is re-asked with the range restated (bounded),
+            # so the one re-ask is only spent on answers that can actually satisfy canon.
             repairs: list[dict] = []
             for target in sorted(targets):
                 target_violations = [v for v in hard if target in v.ids]
-                answer_text = (await ask(
-                    age_repair_prompt(plan, [target], target_violations),
-                    temperature=0.2,
-                    max_tokens=1024,
-                    root=cache_root,
-                    response_schema=AGE_REPAIR_SCHEMA,
-                )).strip()
-                repairs.extend(_apply_age_answer(plan, [target], parse_plan(answer_text)))
+                feasible = {}
+                for violation in target_violations:
+                    if target in violation.feasible:
+                        feasible[target] = violation.feasible[target]
+                applied = False
+                for attempt in range(1, AGE_REPAIR_MAX_ATTEMPTS + 1):
+                    answer_text = (await ask(
+                        age_repair_prompt(plan, [target], target_violations),
+                        temperature=0.2,
+                        max_tokens=1024,
+                        root=cache_root,
+                        response_schema=AGE_REPAIR_SCHEMA,
+                    )).strip()
+                    answer = parse_plan(answer_text)
+                    row = answer.get("characters", {}).get(target) if isinstance(answer.get("characters"), dict) else None
+                    if isinstance(row, dict) and not _age_answer_in_range(row, feasible.get(target)):
+                        print(
+                            f"  cast plan age repair {target} attempt {attempt} out of range "
+                            f"{feasible.get(target)}; re-asking"
+                        )
+                        continue
+                    repairs.extend(_apply_age_answer(plan, [target], answer))
+                    applied = True
+                    break
+                if not applied:
+                    raise ValueError(
+                        f"cast plan age repair for {target} failed after {AGE_REPAIR_MAX_ATTEMPTS} attempts: "
+                        f"answers outside feasible {feasible.get(target)}"
+                    )
         else:
             # recorded replays keep the original single whole-plan repair byte-for-byte
             answer_text = (await ask(

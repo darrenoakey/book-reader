@@ -604,9 +604,44 @@ def test_two_character_section_failure_closes_plan(monkeypatch, tmp_path: Path) 
     async def answer(prompt: str, **kwargs) -> str:
         data = json.loads(_section_answer(prompt))
         ids = list(data["characters"])
+        if len(ids) >= 2:
+            data["characters"].pop(ids[-1])
+        return json.dumps(data)
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    with pytest.raises(ValueError, match="failed after 3 attempts"):
+        asyncio.run(build_cast_plan(project, cast, story_context="A harbour town."))
+
+
+def test_half_section_splits_into_pairs_on_persistent_omission(monkeypatch, tmp_path: Path) -> None:
+    cast = _big_cast(17)
+    project = _write_project(tmp_path, cast)
+    calls = {"n": 0}
+
+    async def answer(prompt: str, **kwargs) -> str:
+        calls["n"] += 1
+        data = json.loads(_section_answer(prompt))
+        ids = list(data["characters"])
+        # systematic: any section with >2 characters loses its last identity; pairs are fine
         if len(ids) > 2:
-            for dropped in ids[-2:]:
-                data["characters"].pop(dropped)
+            data["characters"].pop(ids[-1])
+        return json.dumps(data)
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    plan = asyncio.run(build_cast_plan(project, cast, story_context="A harbour town."))
+    assert set(plan["characters"]) == set(cast)
+    assert calls["n"] > 3, "pair splits must add calls"
+
+
+def test_pair_section_failure_closes_plan(monkeypatch, tmp_path: Path) -> None:
+    cast = _big_cast(17)
+    project = _write_project(tmp_path, cast)
+
+    async def answer(prompt: str, **kwargs) -> str:
+        data = json.loads(_section_answer(prompt))
+        ids = list(data["characters"])
+        if len(ids) >= 2:
+            data["characters"].pop(ids[-1])
         return json.dumps(data)
 
     monkeypatch.setattr("src.cast_plan.ask", answer)

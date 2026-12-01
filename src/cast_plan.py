@@ -692,6 +692,46 @@ async def build_cast_plan_sectioned(
                     except ValueError as error:
                         half_error = error
                         print(f"  cast plan half-section attempt {attempt} invalid: {error}")
+                if half_normalized is None and len(half) > 2:
+                    # a 4-character half that keeps dropping the same identity (White Dragon:
+                    # meers) splits once more into pairs — the same deterministic halving, one
+                    # level deeper. Only a 2-character section that still fails closes the plan.
+                    print(
+                        f"  cast plan half-section failed after {SECTION_MAX_ATTEMPTS} attempts ({half_error}); "
+                        f"splitting {len(half)} -> pairs"
+                    )
+                    for pair_start in range(0, len(half), 2):
+                        pair = half[pair_start : pair_start + 2]
+                        pair_prompt = _section_prompt(pair, story_context, relations_text)
+                        pair_known = {row["id"] for row in pair}
+                        pair_normalized = None
+                        pair_error: ValueError | None = None
+                        for attempt in range(1, SECTION_MAX_ATTEMPTS + 1):
+                            raw_text = (
+                                await ask(
+                                    pair_prompt,
+                                    temperature=0.2,
+                                    max_tokens=section_max_tokens(len(pair)),
+                                    root=cache_root,
+                                    timeout=request_timeout,
+                                )
+                            ).strip()
+                            try:
+                                raw = parse_plan(raw_text)
+                                pair_normalized = normalize_plan(raw, pair_known, pair)
+                                break
+                            except ValueError as error:
+                                pair_error = error
+                                print(f"  cast plan pair-section attempt {attempt} invalid: {error}")
+                        if pair_normalized is None:
+                            raise ValueError(
+                                f"cast plan pair-section failed after {SECTION_MAX_ATTEMPTS} attempts: {pair_error}"
+                            )
+                        for char_id, entry in pair_normalized["characters"].items():
+                            raw_entry = raw.get("characters", {}).get(char_id, {}) if isinstance(raw.get("characters"), dict) else {}
+                            entry["origin_hint"] = str(raw_entry.get("origin_hint") or "").strip()[:120]
+                        section_plans.append(pair_normalized["characters"])
+                    continue
                 if half_normalized is None:
                     raise ValueError(
                         f"cast plan half-section failed after {SECTION_MAX_ATTEMPTS} attempts: {half_error}"

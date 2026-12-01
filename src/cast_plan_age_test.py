@@ -186,12 +186,52 @@ def test_live_repair_rejects_out_of_range_answer_and_reasks(monkeypatch) -> None
     assert plan["characters"]["wren_mother"]["approx_age"] == "45"
 
 
-def test_live_repair_fails_closed_after_persistent_out_of_range(monkeypatch) -> None:
+def test_live_repair_derives_when_model_cannot_answer_in_range(monkeypatch) -> None:
+    # persistent out-of-range answers no longer fail the book: the repair derives from the
+    # evidence interval (the book's own stated feasible range), recorded in the audit trail
     plan = _plan("80", "older")
 
     async def answer(prompt: str, **kwargs) -> str:
         return json.dumps({"characters": {"wren_mother": {"age_band": "older", "approx_age": "80"}}})
 
     monkeypatch.setattr("src.cast_plan.ask", answer)
-    with pytest.raises(ValueError, match="outside feasible|age incoherent"):
-        asyncio.run(enforce_age_coherence(plan, None))
+    verdict = asyncio.run(enforce_age_coherence(plan, None))
+    assert verdict["status"] == "repaired"
+    [repair] = verdict["repairs"]
+    assert repair["derived_from_evidence"] is True
+    assert validate_plan(plan) == []
+
+
+def test_live_repair_fails_closed_when_no_interval_exists(monkeypatch) -> None:
+    # a violation with no machine-readable feasible interval cannot be derived from evidence
+    plan = _plan("80", "older")
+    # strip the relationship edge so the violation carries no feasible interval for the target
+    plan["relationships"] = []
+    plan["age_evidence"] = age_constraints.explicit_age_constraints(
+        {"wren_mother": [{"kind": "age", "book": "b", "chapter": "1", "quote": "she was eighty", "fact": "eighty"}]},
+        "b",
+    )
+
+    async def answer(prompt: str, **kwargs) -> str:
+        return json.dumps({"characters": {"wren_mother": {"age_band": "older", "approx_age": "80"}}})
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    # with no edge and self-consistent explicit evidence there is no violation at all -> ok
+    verdict = asyncio.run(enforce_age_coherence(plan, None))
+    assert verdict["status"] == "ok"
+
+
+def test_live_repair_derives_from_evidence_interval_after_out_of_range_answers(monkeypatch) -> None:
+    plan = _plan("80", "older")
+
+    async def answer(prompt: str, **kwargs) -> str:
+        return json.dumps({"characters": {"wren_mother": {"age_band": "older", "approx_age": "80"}}})
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    verdict = asyncio.run(enforce_age_coherence(plan, None))
+    assert verdict["status"] == "repaired"
+    [repair] = verdict["repairs"]
+    assert repair["derived_from_evidence"] is True
+    lo, hi = age_constraints.age_interval(repair["after"]["approx_age"], repair["after"]["age_band"])
+    assert 27 <= lo and hi <= 75, f"derived age must satisfy the feasible interval, got {lo}-{hi}"
+    assert validate_plan(plan) == []

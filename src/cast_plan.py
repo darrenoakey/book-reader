@@ -1145,6 +1145,19 @@ def _apply_age_answer(plan: dict, targets: list[str], answer: dict) -> list[dict
     return repairs
 
 
+def _derive_age_from_interval(interval: tuple[int, int]) -> tuple[str, str]:
+    """Deterministic evidence-derived age: the band containing the interval midpoint and the
+    midpoint as approx_age. The interval comes from the book's explicit age evidence, so this
+    is the stated evidence applied, not a guess."""
+    lo, hi = interval
+    mid = (lo + hi) // 2
+    for band in ("child", "teen", "young_adult", "adult", "middle_aged", "older"):
+        band_lo, band_hi = age_constraints.AGE_BAND_RANGES.get(band, (0, 0))
+        if band_lo <= mid <= band_hi:
+            return band, f"about {mid}"
+    return "unknown", f"about {mid}"
+
+
 AGE_REPAIR_MAX_ATTEMPTS = 3
 
 
@@ -1211,10 +1224,31 @@ async def enforce_age_coherence(plan: dict, cache_root: Path | str | None = None
                     applied = True
                     break
                 if not applied:
-                    raise ValueError(
-                        f"cast plan age repair for {target} failed after {AGE_REPAIR_MAX_ATTEMPTS} attempts: "
-                        f"answers outside feasible {feasible.get(target)}"
+                    interval = feasible.get(target)
+                    if interval is None:
+                        raise ValueError(
+                            f"cast plan age repair for {target} failed after {AGE_REPAIR_MAX_ATTEMPTS} attempts: "
+                            "answers outside feasible and no evidence-derived interval exists"
+                        )
+                    # The model cannot place the age inside the evidence-derived interval after
+                    # bounded retries. The interval itself is computed from the book's explicit
+                    # quotes, so deriving the repair from it applies the stated evidence rather
+                    # than guessing — the alternative (failing the whole book) helps no one.
+                    derived_band, derived_age = _derive_age_from_interval(interval)
+                    entry = plan["characters"][target]
+                    before = {"age_band": entry["age_band"], "approx_age": entry["approx_age"]}
+                    entry["age_band"], entry["approx_age"] = derived_band, derived_age
+                    repairs.append(
+                        {
+                            "id": target,
+                            "before": before,
+                            "after": {"age_band": derived_band, "approx_age": derived_age},
+                            "reason": f"derived from explicit evidence interval {interval} after "
+                            f"{AGE_REPAIR_MAX_ATTEMPTS} out-of-range model answers",
+                            "derived_from_evidence": True,
+                        }
                     )
+                    print(f"  cast plan age repair {target}: derived {derived_band}/{derived_age} from evidence interval {interval}")
         else:
             # recorded replays keep the original single whole-plan repair byte-for-byte
             answer_text = (await ask(

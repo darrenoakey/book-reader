@@ -288,3 +288,37 @@ def test_detect_vocal_spans_and_derive_versioned_cache(tmp_path: Path, monkeypat
     )
     assert out_short.is_file()
     assert calls["demucs"] == 2
+
+
+def test_derive_playback_wav_fails_closed_on_overlong_silent_vocals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+
+    sr = 24000
+    dur = 25.0
+    t = np.arange(round(dur * sr), dtype=np.float32) / sr
+    mix = 0.20 * np.sin(2.0 * np.pi * 220.0 * t)
+    silent_vocals = np.zeros_like(t)
+
+    raw_wav = tmp_path / "music" / "overlong99.wav"
+    vocals_wav = tmp_path / "silent_vocals.wav"
+    _write_pcm16_wav(raw_wav, mix, sr)
+    _write_pcm16_wav(vocals_wav, silent_vocals, sr)
+    raw_before = raw_wav.read_bytes()
+    silent_b64 = _b64(vocals_wav.read_bytes())
+
+    class SilentDemucs:
+        def submit(self, job_type, who=None, why=None, **params):
+            return "demucs-silent-1"
+
+        def status(self, job_id):
+            return {"status": "completed", "result": {"vocals_b64": silent_b64, "duration_seconds": dur}}
+
+    monkeypatch.setattr(music_gen, "_client", lambda timeout=60: SilentDemucs())
+    with pytest.raises(music_gen.MusicGenerationError, match="no vocal spans detected in overlong sung cue"):
+        music_gen.derive_playback_wav(
+            tmp_path, raw_wav, sid="overlong99", lyrics="Words that must not be lost", title="Lost Voice"
+        )
+    assert raw_wav.read_bytes() == raw_before
+    assert not list(music_gen.derived_cache_dir(tmp_path).glob("*.wav"))

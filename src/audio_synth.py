@@ -200,11 +200,37 @@ def _plan_song_line(
                 title=title,
             )
         except music_gen.MusicGenerationError as error:
+            raw_duration = wav_duration(wav_path)
+            if raw_duration > music_gen.MAX_INSTRUMENTAL_SECONDS + 1e-6:
+                ledger.record(
+                    "audio",
+                    f"{script_path.name}:{line_number}",
+                    "song_instrumental_trim_failed",
+                    (
+                        f"yue2 song {title!r} ({raw_duration:.2f}s) could not be separated/trimmed to "
+                        f"<={music_gen.MAX_INSTRUMENTAL_SECONDS:.1f}s instrumental; raw wav kept intact for retry: {error}"
+                    ),
+                    severity="error",
+                    evidence={
+                        "song_id": sid,
+                        "title": title,
+                        "chapter": chapter_name,
+                        "raw_wav": str(wav_path),
+                        "raw_duration_seconds": round(raw_duration, 4),
+                        "max_instrumental_seconds": music_gen.MAX_INSTRUMENTAL_SECONDS,
+                        "retryable": True,
+                    },
+                    checkpoint={"chapter": chapter_name, "line": line_number},
+                )
+                raise OperationalError(
+                    "song_instrumental_trim_failed",
+                    f"retryable assembly failure for overlong song {title!r} ({raw_duration:.2f}s): {error}",
+                ) from error
             ledger.record(
                 "audio",
                 f"{script_path.name}:{line_number}",
                 "song_instrumental_trim_failed",
-                f"yue2 song {title!r} instrumental trim unavailable; keeping raw song: {error}",
+                f"yue2 song {title!r} instrumental trim unavailable; keeping short raw song: {error}",
                 severity="warning",
                 evidence={"song_id": sid, "title": title, "chapter": chapter_name},
                 checkpoint={"chapter": chapter_name, "line": line_number},

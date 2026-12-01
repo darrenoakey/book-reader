@@ -968,6 +968,12 @@ def derive_playback_wav(
                 Path(tmp_v).unlink(missing_ok=True)
         else:
             detected_spans = list(vocal_spans)
+        if has_lyrics and not detected_spans:
+            raise MusicGenerationError(
+                f"no vocal spans detected in overlong sung cue {title or sid!r} "
+                f"({duration:.2f}s > {float(max_instrumental_seconds):.2f}s); "
+                f"original raw wav preserved at {source_wav}"
+            )
         plan = plan_instrumental_trim(
             duration,
             detected_spans,

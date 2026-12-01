@@ -162,3 +162,88 @@ def test_plan_chapter_uses_derived_song_and_replaces_stale_line_cache(
     assert sidecar["derived_version"] == music_gen.DERIVED_MUSIC_VERSION
     assert sidecar["song_id"] == "abc123def456"
     assert line_meta[0]["speaker"] == "menolly (song)"
+
+
+@pytest.mark.parametrize("failure_mode", ["demucs_failed", "no_vocals"])
+def test_overlong_cue_separation_failure_is_logged_retryable_and_preserves_raw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    import base64
+    import wave
+
+    import numpy as np
+
+    from src.data_recovery import OperationalError
+
+    project = _project(tmp_path)
+    script = project / "script" / "01-chapter.jsonl"
+    script.write_text(json.dumps(SONG_LINE) + "\n", encoding="utf-8")
+
+    sr = 24000
+    dur = 30.0
+    t = np.arange(round(dur * sr), dtype=np.float32) / sr
+    bed = 0.12 * np.sin(2.0 * np.pi * 220.0 * t)
+    vocals = np.zeros_like(t)
+    vm = (t >= 12.0) & (t < 18.0)
+    vocals[vm] = 0.45 * np.sin(2.0 * np.pi * 660.0 * t[vm])
+    mix = bed + vocals
+
+    def write_wav(path: Path, samples: np.ndarray) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pcm = np.round(np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+        with wave.open(str(path), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(sr)
+            handle.writeframes(pcm.tobytes())
+
+    raw_song = music_gen.cache_dir(project) / "abc123def456.wav"
+    write_wav(raw_song, mix)
+    (music_gen.cache_dir(project) / "abc123def456.json").write_text("{}", encoding="utf-8")
+    raw_bytes = raw_song.read_bytes()
+
+    silent_wav = tmp_path / "silent.wav"
+    write_wav(silent_wav, np.zeros_like(t))
+    silent_b64 = base64.b64encode(silent_wav.read_bytes()).decode("ascii")
+
+    good_wav = tmp_path / "good_vocals.wav"
+    write_wav(good_wav, vocals)
+    good_b64 = base64.b64encode(good_wav.read_bytes()).decode("ascii")
+
+    state = {"attempt": 0}
+
+    class RecoveringDemucs:
+        def submit(self, job_type, who=None, why=None, **params):
+            state["attempt"] += 1
+            return f"demucs-attempt-{state['attempt']}"
+
+        def status(self, job_id):
+            if state["attempt"] == 1:
+                if failure_mode == "demucs_failed":
+                    return {"status": "failed", "error": "demucs worker busy"}
+                return {"status": "completed", "result": {"vocals_b64": silent_b64, "duration_seconds": dur}}
+            return {"status": "completed", "result": {"vocals_b64": good_b64, "duration_seconds": dur}}
+
+    monkeypatch.setattr(music_gen, "_client", lambda timeout=60: RecoveringDemucs())
+
+    ledger = RecoveryLedger(project)
+    with pytest.raises(OperationalError) as caught:
+        audio_synth.synthesize_chapter(script, project / "audio", project / "voices", {"narrator", "menolly"}, ledger)
+    assert caught.value.status == "song_instrumental_trim_failed"
+    # Raw song is intact, no chapter wav published, and retryable error logged.
+    assert raw_song.read_bytes() == raw_bytes
+    assert not (project / "audio" / "01-chapter.wav").exists()
+    assert not list(music_gen.derived_cache_dir(project).glob("*.wav"))
+    rows = ledger.entries()
+    trim_errors = [r for r in rows if r["code"] == "song_instrumental_trim_failed"]
+    assert len(trim_errors) == 1
+    assert trim_errors[0]["severity"] == "error"
+    assert trim_errors[0]["evidence"]["retryable"] is True
+    assert trim_errors[0]["evidence"]["raw_duration_seconds"] == pytest.approx(dur, abs=0.05)
+
+    # Retry succeeds once Demucs returns the real vocal stem — zero YuE2 regeneration needed.
+    chapter_wav = audio_synth.synthesize_chapter(
+        script, project / "audio", project / "voices", {"narrator", "menolly"}, ledger
+    )
+    assert chapter_wav.is_file()
+    assert audio_synth.wav_duration(chapter_wav) == pytest.approx(16.0, abs=0.4)

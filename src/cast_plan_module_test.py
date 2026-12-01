@@ -367,3 +367,43 @@ def test_spelled_out_age_drives_band_and_description_check() -> None:
     adult = {"gender": "female", "age_band": "adult", "approx_age": "mid 40s", "accent": "unknown"}
     assert description_violations("A 45-year-old woman, steady and low.", adult) == []
     assert description_violations("An old woman, frail and slow.", adult) != []
+
+
+def test_missing_age_cue_is_filled_from_the_plan_but_contradictions_are_not() -> None:
+    from src.voice_acoustic import add_planned_age_cue, description_violations
+
+    ista = {"gender": "female", "age_band": "young_adult", "approx_age": "nineteen", "accent": "unknown"}
+    omitted = "A woman with a light, clear voice, direct and practical."
+    assert any(v.endswith("age cue") for v in description_violations(omitted, ista))
+    filled = add_planned_age_cue(omitted, ista)
+    assert filled.startswith(omitted) and "nineteen" in filled
+    assert description_violations(filled, ista) == []
+    # a description that contradicts the plan stays a violation after filling
+    elderly = "An elderly woman, frail and slow."
+    assert description_violations(add_planned_age_cue(elderly, ista), ista) != []
+    wrong_gender = "A man with a light, clear voice."
+    assert description_violations(add_planned_age_cue(wrong_gender, ista), ista) != []
+    mara = {"gender": "female", "age_band": "adult", "approx_age": "mid 40s", "accent": "unknown"}
+    assert description_violations(add_planned_age_cue("A woman, steady and low.", mara), mara) == []
+
+
+def test_validated_description_fills_a_missing_age_cue_after_repair(monkeypatch) -> None:
+    import asyncio
+
+    from src import voice_description
+
+    plan = {"characters": {"ista": {"gender": "female", "age_band": "young_adult", "approx_age": "nineteen",
+                                    "accent": "unknown"}}}
+    replies = iter(["A woman with a light voice.", "A woman with a light, clear voice."])
+
+    async def answer(prompt, cache_root=None):
+        return next(replies)
+
+    monkeypatch.setattr(voice_description, "query_sonnet", answer)
+    text = asyncio.run(voice_description._validated_description("ista", "prompt", plan, None))
+    assert text.startswith("A woman with a light, clear voice.") and "nineteen" in text
+
+    replies = iter(["A man with a light voice.", "A man with a light voice."])
+    monkeypatch.setattr(voice_description, "query_sonnet", lambda p, c=None: answer(p, c))
+    with pytest.raises(ValueError, match="contradicts the cast plan"):
+        asyncio.run(voice_description._validated_description("ista", "prompt", plan, None))

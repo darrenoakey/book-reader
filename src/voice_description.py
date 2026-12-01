@@ -103,14 +103,20 @@ async def _validated_description(char_id: str, prompt: str, plan: dict | None, c
     # programmatically so the result is guaranteed spoken-only rather than failing the whole pipeline.
     # Only the musical-delivery violation is auto-strippable; a gender/age/accent contradiction still
     # fails closed (a wrong-gender clip is worse than none).
-    from src.voice_acoustic import strip_musical_delivery
+    from src.voice_acoustic import add_planned_age_cue, strip_musical_delivery
 
     remaining = description_violations(text2, profile)
-    if all("musical/sung delivery" in v for v in remaining):
-        stripped = strip_musical_delivery(text2)
-        if stripped and not description_violations(stripped, profile):
-            print(f"  {char_id}: removed residual sung-delivery wording deterministically")
-            return stripped
+    musical = [v for v in remaining if "musical/sung delivery" in v]
+    missing_age = [v for v in remaining if v.endswith("age cue") and v.startswith("description has no")]
+    if remaining and len(musical) + len(missing_age) == len(remaining):
+        candidate = strip_musical_delivery(text2) if musical else text2
+        if candidate and missing_age:
+            candidate = add_planned_age_cue(candidate, profile)
+        if candidate and not description_violations(candidate, profile):
+            fixes = (["removed residual sung-delivery wording"] if musical else []) + (
+                ["stated the planned age"] if missing_age else [])
+            print(f"  {char_id}: {' and '.join(fixes)} deterministically")
+            return candidate
     raise ValueError(
         f"voice description for {char_id} contradicts the cast plan after repair: "
         + "; ".join(description_violations(text2, profile))

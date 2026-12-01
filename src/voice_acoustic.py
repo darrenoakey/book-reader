@@ -149,6 +149,31 @@ def strip_musical_delivery(description: str) -> str:
     return strip_clauses(description, musical_delivery_terms)
 
 
+# A missing age cue is an omission, not a contradiction: the plan already knows the age.
+# Deterministic last resort after the bounded repair: state the plan's own age so the
+# reference clip is designed at the planned age. Anything that contradicts the plan is
+# never "filled in" here; the caller re-checks and still fails closed.
+_AGE_PHRASE = {
+    "child": "child",
+    "teen": "teenage",
+    "young_adult": "young adult",
+    "adult": "adult",
+    "middle_aged": "middle-aged",
+    "older": "older",
+}
+
+
+def add_planned_age_cue(description: str, profile: dict) -> str:
+    band = _effective_age_band(profile)
+    phrase = _AGE_PHRASE.get(band or "")
+    if not phrase:
+        return description
+    approx = " ".join(str(profile.get("approx_age") or "").split())
+    stated = f"Age: {approx}, a {phrase} voice." if approx else f"Age: a {phrase} voice."
+    text = description.strip()
+    return f"{text} {stated}" if text else stated
+
+
 # Loud, projected or performed delivery. Measured on real Breeze voice designs, these words push
 # a described deep male voice well above its speaking range (a "booming" rich male at 200-260 Hz);
 # removing just their clauses brings designs back into range while keeping every other quality.

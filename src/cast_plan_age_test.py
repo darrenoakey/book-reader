@@ -235,3 +235,26 @@ def test_live_repair_derives_from_evidence_interval_after_out_of_range_answers(m
     lo, hi = age_constraints.age_interval(repair["after"]["approx_age"], repair["after"]["age_band"])
     assert 27 <= lo and hi <= 75, f"derived age must satisfy the feasible interval, got {lo}-{hi}"
     assert validate_plan(plan) == []
+
+
+def test_derive_uses_intersection_of_all_constraints(monkeypatch) -> None:
+    # sharra: explicit evidence (23-26) AND parent_of brekke (22-74) -> binding range is the
+    # intersection (23-26); deriving from the parent interval alone (57-106) violates the explicit one
+    plan = _plan("80", "older")
+    plan["characters"]["brekke"] = _row("female", "teen", "14")
+    plan["relationships"] = [EDGE, {"a": "wren_mother", "rel": "parent_of", "b": "brekke"}]
+    # brekke at 14 forces wren_mother's parent feasible to (28, 74); intersected with the wren
+    # edge's (27, 75) the binding range is (28, 74) — the derive must satisfy BOTH
+
+    async def answer(prompt: str, **kwargs) -> str:
+        return json.dumps({"characters": {"wren_mother": {"age_band": "older", "approx_age": "80"}}})
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    verdict = asyncio.run(enforce_age_coherence(plan, None))
+    assert verdict["status"] == "repaired"
+    [repair] = [r for r in verdict["repairs"] if r["id"] == "wren_mother"]
+    assert repair["derived_from_evidence"] is True
+    lo, hi = age_constraints.age_interval(repair["after"]["approx_age"], repair["after"]["age_band"])
+    # must satisfy BOTH parent constraints: (27,75) from wren and (28,74) from brekke -> (28,74)
+    assert 28 <= lo and hi <= 74, f"derived age {lo}-{hi} outside the intersection (28,74)"
+    assert validate_plan(plan) == []

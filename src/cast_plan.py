@@ -1199,10 +1199,16 @@ async def enforce_age_coherence(plan: dict, cache_root: Path | str | None = None
             repairs: list[dict] = []
             for target in sorted(targets):
                 target_violations = [v for v in hard if target in v.ids]
-                feasible = {}
-                for violation in target_violations:
-                    if target in violation.feasible:
-                        feasible[target] = violation.feasible[target]
+                # intersect ALL of the target's violation intervals: an age is only valid when
+                # it satisfies every constraint at once (sharra: explicit (23,26) AND parent
+                # (22,74) -> the binding range is the intersection (23,26), not either alone)
+                feasible_intervals = [violation.feasible[target] for violation in target_violations if target in violation.feasible]
+                feasible: dict[str, tuple[int, int]] = {}
+                if feasible_intervals:
+                    lo = max(interval[0] for interval in feasible_intervals)
+                    hi = min(interval[1] for interval in feasible_intervals)
+                    if lo <= hi:
+                        feasible[target] = (lo, hi)
                 applied = False
                 for attempt in range(1, AGE_REPAIR_MAX_ATTEMPTS + 1):
                     answer_text = (await ask(
@@ -1228,7 +1234,8 @@ async def enforce_age_coherence(plan: dict, cache_root: Path | str | None = None
                     if interval is None:
                         raise ValueError(
                             f"cast plan age repair for {target} failed after {AGE_REPAIR_MAX_ATTEMPTS} attempts: "
-                            "answers outside feasible and no evidence-derived interval exists"
+                            "answers outside feasible and the target's constraints are mutually contradictory "
+                            "(no age satisfies all of them)"
                         )
                     # The model cannot place the age inside the evidence-derived interval after
                     # bounded retries. The interval itself is computed from the book's explicit

@@ -410,7 +410,7 @@ def request_revision(
     revision_key: str,
     *,
     after_job_id: str | None = None,
-    narrator_voice: str = "deep male",
+    narrator_voice: str = "newsreader",
     deliver: bool = True,
     start: bool = True,
     config_path: Path = CONFIG_PATH,
@@ -878,7 +878,7 @@ def main(argv: list[str]) -> int:
     p_request.add_argument("--series", help="series this book belongs to; a published parent becomes its voice contract")
     p_request.add_argument(
         "--narrator-voice",
-        help="explicit narrator voice for this book (default: the configured deep male narrator)",
+        help="explicit narrator voice for this book (default: the configured newsreader narrator)",
     )
     p_request.add_argument(
         "--series-required",
@@ -897,7 +897,7 @@ def main(argv: list[str]) -> int:
     p_revision.add_argument("original_job_id")
     p_revision.add_argument("--revision-key", required=True)
     p_revision.add_argument("--after-job")
-    p_revision.add_argument("--narrator-voice", default="deep male")
+    p_revision.add_argument("--narrator-voice", default="newsreader")
     p_revision.add_argument("--no-deliver", action="store_true")
     p_revision.add_argument("--no-start", action="store_true")
     p_revision.add_argument("--series-required", action="append", default=None)

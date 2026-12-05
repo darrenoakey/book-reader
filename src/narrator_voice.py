@@ -1,20 +1,24 @@
 """The durable narrator default and its explicit per-book/series override.
 
-Darren's standing preference: future audiobooks are narrated by a deep male
-voice unless a book or series explicitly asks for something else. Character
-voices and series continuity are untouched — this governs the ``narrator``
-identity only.
+Darren's standing preference: future audiobooks are narrated by a deep,
+grounded, steady newsreader voice — clear and natural with understated
+prosody, a neutral-to-light accent, no quirks or recognizably distinctive
+delivery, easy to listen to for hours. Gender is deliberately unrestricted.
+Character voices and series continuity are untouched — this governs the
+``narrator`` identity only.
 
 Two layers, both durable in git-ignored config rather than an environment
 variable:
 
 * ``[audiobook] narrator_voice`` in ``local/config.toml`` — the machine default
-  applied to every future request. Unset means the built-in deep male default.
+  applied to every future request. Unset means the built-in newsreader default.
 * an explicit per-job override recorded on the request (``--narrator-voice``)
   and, for a whole series, on the series registry entry the parent publishes.
 
 Resolution is fail-closed: an unrecognized value raises instead of silently
-narrating in the wrong voice.
+narrating in the wrong voice. The pre-newsreader ``deep male`` choice remains a
+valid *explicit* override so old series contracts and explicit title requests
+never fail closed after the default changes.
 """
 
 from __future__ import annotations
@@ -23,17 +27,26 @@ import re
 import tomllib
 from pathlib import Path
 
-DEFAULT_NARRATOR_VOICE = "deep male"
+DEFAULT_NARRATOR_VOICE = "newsreader"
+NEWSREADER = "newsreader"
 DEEP_MALE = "deep male"
 FEMALE = "female"
 NEUTRAL = "neutral"
 
-KNOWN_NARRATOR_VOICES = (DEEP_MALE, FEMALE, NEUTRAL)
+KNOWN_NARRATOR_VOICES = (NEWSREADER, FEMALE, NEUTRAL, DEEP_MALE)
 
 # The acoustic instruction handed to the voice-design model. Only the leading
-# gender/timbre clause changes between choices; the rest keeps narration clear
-# and level so the default is an actual narration voice, not a performance.
+# timbre clause changes between choices; the rest keeps narration clear and
+# level so the default is an actual narration voice, not a performance.
 _DESCRIPTION_TEMPLATES = {
+    NEWSREADER: (
+        "A deep, grounded audiobook narrator's voice with the steady, even delivery of a "
+        "newsreader: clear and warm, with natural, understated prosody and a neutral to light "
+        "accent. Unhurried, precise articulation, calm and authoritative, with no quirks or "
+        "recognizably distinctive delivery, easy to listen to for hours, carrying long passages "
+        "of prose without strain. The narrator keeps character dialogue clearly distinct from "
+        "the narration."
+    ),
     DEEP_MALE: (
         "A deep male audiobook narrator's voice in his forties: low-pitched, rich and resonant, "
         "with a warm chest-tone. Steady, unhurried pacing and clear articulation, calm and "
@@ -54,9 +67,12 @@ _DESCRIPTION_TEMPLATES = {
     ),
 }
 
-# Words a narrator description must contain for the deep-male contract to hold;
+# Words a narrator description must contain for a given contract to hold;
 # checked against the materialised description so a drifting model response
-# cannot quietly deliver a different narrator than the one configured.
+# cannot quietly deliver a different narrator than the one configured. The
+# newsreader contract is gender-free, so its cues are delivery cues, not
+# gender cues.
+_NEWSREADER_CUES = ("steady", "understated", "neutral", "grounded")
 _DEEP_MALE_CUES = ("male", "deep", "low")
 
 CONFIG_SECTION = "audiobook"
@@ -79,6 +95,9 @@ def normalize(value: str | None) -> str:
     if text in KNOWN_NARRATOR_VOICES:
         return text
     words = set(re.findall(r"[a-z]+", text))
+    # a newsreader/newscaster/anchor phrase names the new default
+    if words & {"newsreader", "newscaster", "anchor", "broadcast", "radio"}:
+        return NEWSREADER
     if "male" in words and ("deep" in words or "low" in words or "baritone" in words or "bass" in words):
         return DEEP_MALE
     if "female" in words:
@@ -87,14 +106,14 @@ def normalize(value: str | None) -> str:
         return NEUTRAL
     raise NarratorVoiceError(
         f"unsupported narrator voice {value!r}; use one of {', '.join(KNOWN_NARRATOR_VOICES)}, "
-        "or a phrase naming one of them (for example 'deep male')"
+        "or a phrase naming one of them (for example 'newsreader' or 'deep male')"
     )
 
 
 # ##################################################################
 # configured default
 # The machine-wide preference from [audiobook] narrator_voice; the built-in
-# deep male default applies when the key is absent.
+# newsreader default applies when the key is absent.
 def configured_default(path: Path | None = None) -> str:
     path = Path(path) if path is not None else CONFIG_PATH
     if not path.is_file():
@@ -169,14 +188,21 @@ def description(choice: str | None = None) -> str:
 
 
 # ##################################################################
-# deep male contract check
-# True when a materialised narrator description is a deep male narration voice.
+# narrator contract check
+# True when a materialised narrator description satisfies the configured
+# narrator's delivery contract. Gender-free choices (newsreader, female,
+# neutral) are only checked against their delivery cues; deep male is checked
+# against its gender/timbre cues.
 def satisfies(choice: str, description_text: str) -> bool:
     resolved = normalize(choice)
     text = self_description(description_text).lower()
-    if resolved != DEEP_MALE:
+    cues = {
+        NEWSREADER: _NEWSREADER_CUES,
+        DEEP_MALE: _DEEP_MALE_CUES,
+    }.get(resolved)
+    if cues is None:
         return True
-    return all(re.search(rf"\b{re.escape(cue)}\b", text) for cue in _DEEP_MALE_CUES)
+    return all(re.search(rf"\b{re.escape(cue)}\b", text) for cue in cues)
 
 
 def self_description(text: str) -> str:
@@ -195,6 +221,7 @@ __all__ = [
     "FEMALE",
     "KNOWN_NARRATOR_VOICES",
     "NEUTRAL",
+    "NEWSREADER",
     "PROJECT_FILE",
     "NarratorVoiceError",
     "configured_default",

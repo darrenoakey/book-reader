@@ -197,7 +197,7 @@ def test_narrator_default_is_unchanged(tmp_path: Path) -> None:
     assert validate_plan(plan) == []
     assert "stated_voice" not in plan["characters"]["narrator"]
     assert "Stated voice" not in profile_block(plan, "narrator")
-    assert narrator_voice.DEFAULT_NARRATOR_VOICE == narrator_voice.DEEP_MALE
+    assert narrator_voice.DEFAULT_NARRATOR_VOICE == narrator_voice.NEWSREADER
     _, entry = asyncio.run(_voice_description_for_one("narrator", characters["narrator"], plan, None, project))
     assert entry["description"] == narrator_voice.description(narrator_voice.resolve_for_project(project))
 

@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from src import narrator_voice
 from src.breeze_voices import REFERENCE_TEXT, prepare_breeze_voices
 from src.cast_plan import SIDECAR_VOICES, plan_fingerprint, write_plan_sidecar
 from src.narrator_voice import DEEP_MALE, FEMALE, NEUTRAL
@@ -103,9 +104,13 @@ def test_unbounded_profile_skips_measurement(tmp_path: Path) -> None:
 
 def test_narrator_profile_follows_configured_template_only(tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
-    config.write_text("")
     project = tmp_path / "book"
     project.mkdir()
+    # the default is now the gender-free newsreader, which has no pitch bound
+    config.write_text("")
+    assert narrator_profile(project, narrator_description(narrator_voice.NEWSREADER), config) is None
+    # an explicit deep male choice still carries its bounded profile
+    config.write_text('[audiobook]\nnarrator_voice = "deep male"\n')
     assert narrator_profile(project, narrator_description(DEEP_MALE), config) == {
         "gender": "male",
         "age_band": "adult",

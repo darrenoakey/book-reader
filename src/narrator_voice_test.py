@@ -1,11 +1,11 @@
 """The durable narrator default, its explicit override, and the narrated proof.
 
-Darren's standing preference: future audiobooks are narrated by a deep male
-voice unless a book or series explicitly overrides it, with character voices
-and series continuity untouched. These tests cover the resolution rules, the
-cast-plan profile the policy imposes, and — the part that actually proves it —
-isolated synthetic prose and a chapter announcement rendered through the real
-TTS engine, so the narrator you hear is the narrator that was configured.
+Darren's standing preference: future audiobooks are narrated by a deep,
+grounded, steady newsreader voice — gender unrestricted, clear and natural with
+understated prosody, a neutral-to-light accent, no quirks or recognizably
+distinctive delivery. Character voices and series continuity are untouched.
+These tests cover the resolution rules, the cast-plan profile the policy
+imposes, and the explicit override that a book or series may still record.
 """
 
 from pathlib import Path
@@ -18,6 +18,7 @@ from src.narrator_voice import (
     DEEP_MALE,
     DEFAULT_NARRATOR_VOICE,
     FEMALE,
+    NEWSREADER,
     NarratorVoiceError,
     configured_default,
     description,
@@ -32,24 +33,30 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 # ##################################################################
-# the default is a deep male voice
+# the default is a deep, grounded, gender-unrestricted newsreader
 # The standing preference, asserted directly so it cannot drift silently.
-def test_built_in_default_is_a_deep_male_narrator() -> None:
-    assert DEFAULT_NARRATOR_VOICE == DEEP_MALE
+def test_built_in_default_is_a_newsreader_narrator() -> None:
+    assert DEFAULT_NARRATOR_VOICE == NEWSREADER
     text = description()
     lowered = text.lower()
-    assert "male" in lowered
-    assert "deep" in lowered or "low-pitched" in lowered
     # a narration voice, not a character performance
     assert "narrator" in lowered
+    # the deep/grounded newsreader delivery contract
+    for cue in ("deep", "grounded", "steady", "understated", "neutral"):
+        assert cue in lowered
+    # gender is deliberately unrestricted — the description never commits to one
+    assert " male" not in lowered
+    assert " female" not in lowered
+    assert " his " not in f" {lowered} "
+    assert " her " not in f" {lowered} "
 
 
 # ##################################################################
-# the default carries the deep-male contract
+# the default carries the newsreader delivery contract
 # satisfies() is what the materialised description is checked against.
-def test_default_description_satisfies_the_deep_male_contract() -> None:
-    assert satisfies(DEEP_MALE, description()) is True
-    assert satisfies(DEEP_MALE, description(FEMALE)) is False
+def test_default_description_satisfies_the_newsreader_contract() -> None:
+    assert satisfies(NEWSREADER, description()) is True
+    assert satisfies(NEWSREADER, description(FEMALE)) is False
 
 
 # ##################################################################
@@ -62,9 +69,18 @@ def test_explicit_override_selects_a_different_narrator() -> None:
 
 
 # ##################################################################
+# the legacy deep male choice remains a valid explicit override
+# Old series contracts and explicit title requests still resolve to it rather
+# than failing closed after the default changed.
+def test_deep_male_remains_a_valid_explicit_choice() -> None:
+    assert resolve(job_override="deep male") == DEEP_MALE
+    assert satisfies(DEEP_MALE, description(DEEP_MALE)) is True
+
+
+# ##################################################################
 # the configuration layer is durable and validated
 # [audiobook] narrator_voice in the git-ignored config is the machine default,
-# and an absent key still yields the deep male default.
+# and an absent key still yields the newsreader default.
 def test_configured_default_reads_the_durable_config(tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
     config.write_text("[audiobook]\nproductions_root = '/tmp'\n", encoding="utf-8")
@@ -72,6 +88,9 @@ def test_configured_default_reads_the_durable_config(tmp_path: Path) -> None:
 
     config.write_text("[audiobook]\nnarrator_voice = \"female\"\n", encoding="utf-8")
     assert configured_default(config) == FEMALE
+
+    config.write_text("[audiobook]\nnarrator_voice = \"newsreader\"\n", encoding="utf-8")
+    assert configured_default(config) == NEWSREADER
 
     config.write_text("[audiobook]\nnarrator_voice = \"deep male\"\n", encoding="utf-8")
     assert configured_default(config) == DEEP_MALE
@@ -89,6 +108,9 @@ def test_unsupported_narrator_voice_fails_closed(tmp_path: Path) -> None:
 
 
 def test_obvious_choice_spellings_normalize() -> None:
+    assert normalize("Newsreader") == NEWSREADER
+    assert normalize("a calm newsreader voice") == NEWSREADER
+    assert normalize("broadcast anchor") == NEWSREADER
     assert normalize("Deep Male") == DEEP_MALE
     assert normalize("a deep, gravelly male voice") == DEEP_MALE
     assert normalize("low baritone male") == DEEP_MALE
@@ -122,7 +144,7 @@ def test_project_override_persists_and_wins(tmp_path: Path) -> None:
 
 # ##################################################################
 # the cast plan never profiles the narrator from the story
-# A deep male narrator must not be rejected because the book's cast is female.
+# A narrator must not be rejected because the book's cast differs from it.
 def test_narrator_profile_is_reading_voice_not_story_demographics() -> None:
     from src.cast_plan import apply_narrator_profile, validate_plan
 

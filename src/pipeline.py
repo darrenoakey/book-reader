@@ -312,7 +312,7 @@ def _run_pipeline_locked(
         mark_step_complete(output_dir, "voices_desc")
     if imported is not None:
         verify_cast_frozen(output_dir, imported)
-    print_step(4, f"Prepare character voices ({tts_engine.engine_name()})")
+    print_step(4, f"Prepare character voices ({tts_engine.engine_name(output_dir)})")
     if prepare_only:
         print_skip("Left for the full run: voice clips need the speech engine")
     elif is_step_complete(output_dir, "voices_clone"):
@@ -342,7 +342,7 @@ def _run_pipeline_locked(
     print_step(6, "Synthesize audio with voice cloning")
     from src.voice_assets import require_audio_binding
 
-    require_audio_binding(output_dir, output_dir / "audio", tts_engine.engine_name())
+    require_audio_binding(output_dir, output_dir / "audio", tts_engine.engine_name(output_dir))
     from src.pronunciation import ensure_lexicon, lexicon_digest
 
     audio_complete = is_step_complete(output_dir, "audio")

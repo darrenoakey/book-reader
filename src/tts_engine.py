@@ -39,11 +39,32 @@ def configured_engine(path: Path | None = None) -> str:
 
 ENGINE = configured_engine()
 
+# Optional per-production engine override. ``tts_engine.txt`` (beside the
+# production, the same durable pattern as narrator_voice.txt) selects the engine
+# for that one production; absent, the configured global engine applies. This is
+# how a single book can be rendered with Kokoro (e.g. to pin the af_kore bank
+# voice) without changing every future book. Unknown values fail closed.
+PROJECT_ENGINE_FILE = "tts_engine.txt"
+VALID_ENGINES = ("breeze", "kokoro", "qwen")
+
+
+def project_engine(output_dir: Path | None = None) -> str:
+    if output_dir is not None:
+        path = Path(output_dir) / PROJECT_ENGINE_FILE
+        if path.is_file():
+            engine = path.read_text(encoding="utf-8").strip().lower()
+            if engine not in VALID_ENGINES:
+                raise ValueError(f"{path} pins unsupported TTS engine {engine!r}")
+            return engine
+    return ENGINE
+
 
 # ##################################################################
 # engine name
-def engine_name() -> str:
-    return ENGINE
+# the engine a production actually uses: a pinned per-project override when
+# present, else the configured global engine.
+def engine_name(output_dir: Path | None = None) -> str:
+    return project_engine(output_dir)
 
 
 # ##################################################################
@@ -52,10 +73,11 @@ def engine_name() -> str:
 def voices_ready(output_dir: Path) -> bool:
     from src.voice_assets import require_materialized_voices
 
-    require_materialized_voices(output_dir, ENGINE)
-    if ENGINE == "breeze":
+    engine = engine_name(output_dir)
+    require_materialized_voices(output_dir, engine)
+    if engine == "breeze":
         return (output_dir / "breeze_voices.json").exists()
-    if ENGINE == "kokoro":
+    if engine == "kokoro":
         return (output_dir / "kokoro_voices.json").exists()
     return (output_dir / "voices").exists()
 
@@ -66,9 +88,10 @@ def voices_ready(output_dir: Path) -> bool:
 def speaker_set(output_dir: Path) -> set[str]:
     import json
 
-    if ENGINE == "breeze":
+    engine = engine_name(output_dir)
+    if engine == "breeze":
         path = output_dir / "breeze_voices.json"
-    elif ENGINE == "kokoro":
+    elif engine == "kokoro":
         path = output_dir / "kokoro_voices.json"
     else:
         path = output_dir / "voices.json"
@@ -81,7 +104,8 @@ def speaker_set(output_dir: Path) -> set[str]:
 # prepare voices
 # create whatever per-character voice artifacts the engine needs
 def prepare_voices(output_dir: Path) -> int:
-    if ENGINE == "breeze":
+    engine = engine_name(output_dir)
+    if engine == "breeze":
         from src.breeze_voices import prepare_breeze_voices
 
         prepare_breeze_voices(output_dir)
@@ -89,7 +113,7 @@ def prepare_voices(output_dir: Path) -> int:
 
         data = json.loads((output_dir / "breeze_voices.json").read_text(encoding="utf-8"))
         return len(data)
-    if ENGINE == "kokoro":
+    if engine == "kokoro":
         from src.kokoro_voices import map_characters_to_voices
 
         map_characters_to_voices(output_dir)
@@ -110,13 +134,14 @@ def synthesize_jobs(jobs: list[dict], output_dir: Path) -> None:
         return
     from src.voice_assets import require_materialized_voices
 
-    require_materialized_voices(output_dir, ENGINE, {job["speaker"] for job in jobs})
-    if ENGINE == "breeze":
+    engine = engine_name(output_dir)
+    require_materialized_voices(output_dir, engine, {job["speaker"] for job in jobs})
+    if engine == "breeze":
         from src.arbiter_tts import tts_breeze_many
 
         tts_breeze_many(jobs, output_dir)
         return
-    if ENGINE == "kokoro":
+    if engine == "kokoro":
         from src.arbiter_tts import tts_kokoro_many
         from src.kokoro_voices import load_voice_map
 

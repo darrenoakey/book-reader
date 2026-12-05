@@ -578,7 +578,7 @@ def _synthesize_announcements(output_dir: Path, plan: dict[Path, dict]) -> None:
              "output_path": staging / path.name}
             for path, identity in pending.items()
         ]
-        print(f"  Generating {len(jobs)} announcements via {tts_engine.engine_name()}...")
+        print(f"  Generating {len(jobs)} announcements via {tts_engine.engine_name(output_dir)}...")
         tts_engine.synthesize_jobs(jobs, output_dir)
         for path, identity in pending.items():
             wav = staging / path.name

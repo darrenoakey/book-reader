@@ -783,7 +783,7 @@ def _synthesize_pending(jobs: list[dict], output_dir: Path) -> None:
 def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Path]:
     from src.voice_assets import require_audio_binding
 
-    require_audio_binding(output_dir, output_dir / "audio", tts_engine.engine_name())
+    require_audio_binding(output_dir, output_dir / "audio", tts_engine.engine_name(output_dir))
     script_dir = output_dir / "script"
     audio_dir = output_dir / "audio"
     voices_dir = output_dir / "voices"

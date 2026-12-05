@@ -208,3 +208,19 @@ def test_engine_configuration_is_toml_and_fail_closed(tmp_path: Path) -> None:
     config.write_text('[tts]\nengine = "unknown"\n')
     with pytest.raises(ValueError, match="unsupported TTS engine"):
         tts_engine.configured_engine(config)
+
+
+# ##################################################################
+# per-project engine override
+# a tts_engine.txt sidecar selects the engine for that one production without
+# changing the global engine; unknown values fail closed.
+def test_project_engine_override(tmp_path: Path) -> None:
+    out = tmp_path / "proj"
+    out.mkdir()
+    assert tts_engine.engine_name(out) == tts_engine.ENGINE
+    (out / tts_engine.PROJECT_ENGINE_FILE).write_text("kokoro\n", encoding="utf-8")
+    assert tts_engine.engine_name(out) == "kokoro"
+    assert tts_engine.ENGINE == tts_engine.ENGINE  # global selection untouched
+    (out / tts_engine.PROJECT_ENGINE_FILE).write_text("nonsense\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unsupported TTS engine"):
+        tts_engine.engine_name(out)

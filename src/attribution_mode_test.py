@@ -68,7 +68,7 @@ def test_unpinned_legacy_never_gets_beamer(tmp_path):
 
 
 def test_mode_label_exact_beamer_identity(tmp_path):
-    assert attribution_mode.mode_label("beamer") == {"engine": "beamer", "model": "opencode-go/beam-free"}
+    assert attribution_mode.mode_label("beamer") == {"engine": "beamer", "model": "opencode-go/beam-contributor"}
 
 
 def test_classify_spans_uses_pinned_project_mode(monkeypatch, tmp_path):

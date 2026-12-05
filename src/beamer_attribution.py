@@ -1,4 +1,4 @@
-"""Speaker attribution through Beamer (opencode-go/beam-free) via the AgentD3 chat route.
+"""Speaker attribution through Beamer (opencode-go/beam-contributor) via the AgentD3 chat route.
 
 Quality-first replacement for the Scriptor first pass: every attribution chunk goes to
 Beamer, never to the fine-tuned Scriptor model, and there is no paid/provider/model substitute —
@@ -59,7 +59,7 @@ from src.scriptor_attribution import (
     user_message,
 )
 
-MODEL = "opencode-go/beam-free"
+MODEL = "opencode-go/beam-contributor"
 AGENTD3_CLI = "agentd3-cli"
 DEFAULT_MAX_IN_FLIGHT = 5
 CALL_TIMEOUT_SECONDS = 300

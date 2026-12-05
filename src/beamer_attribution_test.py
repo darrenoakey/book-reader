@@ -269,7 +269,7 @@ def test_partition_resume_uses_chunk_cache_without_rebilling(monkeypatch, tmp_pa
 
 
 def test_chunk_key_changes_with_model():
-    key_a = _chunk_key("opencode-go/beam-free", "sys", "user")
+    key_a = _chunk_key("opencode-go/beam-contributor", "sys", "user")
     key_b = _chunk_key("opencode-go/other", "sys", "user")
     assert key_a != key_b
 

@@ -111,6 +111,26 @@ ENGLISH_VOICES = [v for v in ALL_VOICES if v[0] in ("a", "b")]
 DEFAULT_VOICE = "af_heart"  # kokoro's reference / highest-quality voice
 DEFAULT_NARRATOR = "bm_george"  # warm British male default for narration
 
+# Optional per-production narrator stock-voice pin. When ``narrator_stock_voice.txt``
+# (beside the production, the same durable pattern as narrator_voice.txt) names a
+# bank voice, the narrator's mapping is FORCED to that voice — the LLM never
+# assigns, blends or replaces it — and a character that collides with it is
+# re-mapped around it. An unknown value fails closed. This is how an explicit
+# audition pick (for example af_kore) is pinned across every chapter.
+NARRATOR_STOCK_FILE = "narrator_stock_voice.txt"
+
+
+def narrator_stock_voice(project: Path) -> str | None:
+    path = Path(project) / NARRATOR_STOCK_FILE
+    if not path.is_file():
+        return None
+    voice = path.read_text(encoding="utf-8").strip()
+    if not voice:
+        return None
+    if voice not in ALL_VOICES:
+        raise ValueError(f"{path} pins unknown Kokoro narrator voice {voice!r}")
+    return voice
+
 # Plan accent phrases → kokoro id prefix. Matched case-insensitively as
 # substrings of the plan accent; unresolvable accents keep the American pool.
 ACCENT_PREFIXES: list[tuple[str, str]] = [
@@ -538,7 +558,12 @@ def map_characters_to_voices(output_dir: Path, voices: list[str] | None = None, 
             continue
         entry = mapping.get(cid, {}) if isinstance(mapping, dict) else {}
         fallback = DEFAULT_NARRATOR if cid == "narrator" else DEFAULT_VOICE
-        voice = _sanitize(entry.get("voice", ""), fallback)
+        pinned = narrator_stock_voice(output_dir) if cid == "narrator" else None
+        voice = _sanitize(pinned if pinned is not None else entry.get("voice", ""), fallback)
+        if pinned is not None and voice != pinned:
+            # the pin is authoritative for the narrator; a sanitizer fallback here
+            # would mean a real bank mismatch, which must never happen silently
+            raise ValueError(f"Kokoro narrator pin {pinned!r} did not map to a bank voice")
         try:
             speed = float(entry.get("speed", 1.0))
         except (TypeError, ValueError):
@@ -584,4 +609,13 @@ def load_voice_map(output_dir: Path) -> dict[str, tuple[str, float]]:
     if not p.exists():
         raise ValueError("kokoro_voices.json not found — run voice mapping first")
     data = json.loads(p.read_text(encoding="utf-8"))
-    return {cid: (v["voice"], float(v.get("speed", 1.0))) for cid, v in data.items()}
+    result = {cid: (v["voice"], float(v.get("speed", 1.0))) for cid, v in data.items()}
+    # The narrator stock-voice pin is authoritative at the synthesis choke point
+    # too, so a resume or a pin added after the mapping was written can never
+    # drift the narrator onto a different voice.
+    pinned = narrator_stock_voice(output_dir)
+    if pinned is not None:
+        if "narrator" not in result:
+            raise ValueError("narrator stock voice pin present but narrator has no mapping")
+        result["narrator"] = (pinned, result["narrator"][1])
+    return result

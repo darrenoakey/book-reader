@@ -6,7 +6,7 @@ pattern as narrator_voice.txt). A later config flip can never reroute an admitte
 active renders keep the mode they were admitted with, and resume reads the pinned file.
 
 Modes:
-* ``beamer`` — every attribution chunk goes to Beamer (opencode-go/beam-free) via the AgentD3
+* ``beamer`` — every attribution chunk goes to Beamer (opencode-go/beam-contributor) via the AgentD3
   chat route. Requires BOTH ``[beamer] enabled = true`` and ``[beamer] eligible = true`` in
   local/config.toml. ``eligible`` is the explicit, fail-closed acknowledgement that the
   book's text leaves this Mac for an external route; unpublished, private or personal

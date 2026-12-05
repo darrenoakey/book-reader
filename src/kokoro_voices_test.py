@@ -9,6 +9,7 @@ from src.kokoro_voices import (
     DEFAULT_NARRATOR,
     DEFAULT_VOICE,
     ENGLISH_VOICES,
+    NARRATOR_STOCK_FILE,
     _build_prompt,
     _catalog_text,
     _parse_mapping,
@@ -16,6 +17,7 @@ from src.kokoro_voices import (
     describe_voice,
     load_voice_map,
     map_characters_to_voices,
+    narrator_stock_voice,
 )
 
 
@@ -159,3 +161,42 @@ def test_map_characters_real_llm() -> None:
             for part in entry["voice"].split("+"):
                 assert part.partition("*")[0] in ALL_VOICES
         assert set(load_voice_map(out)) == {"narrator", "ann"}
+
+
+# ##################################################################
+# narrator stock-voice pin
+# an explicit audition pick (af_kore) is forced onto the narrator's mapping and
+# is never overwritten or blended; an unknown pin fails closed.
+def test_narrator_stock_voice_reads_durable_pin() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        assert narrator_stock_voice(out) is None
+        (out / NARRATOR_STOCK_FILE).write_text("af_kore\n", encoding="utf-8")
+        assert narrator_stock_voice(out) == "af_kore"
+
+
+def test_narrator_stock_voice_rejects_unknown() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        (out / NARRATOR_STOCK_FILE).write_text("not_a_voice\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="unknown Kokoro narrator voice"):
+            narrator_stock_voice(out)
+
+
+def test_narrator_pin_forces_af_kore_at_load_voice_map() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        (out / "kokoro_voices.json").write_text(
+            json.dumps(
+                {
+                    "narrator": {"voice": "bm_george", "speed": 0.9},
+                    "ann": {"voice": "af_heart", "speed": 1.0},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (out / NARRATOR_STOCK_FILE).write_text("af_kore\n", encoding="utf-8")
+        mapping = load_voice_map(out)
+        assert mapping["narrator"] == ("af_kore", 0.9)
+        # other characters are untouched
+        assert mapping["ann"] == ("af_heart", 1.0)

@@ -88,7 +88,7 @@ def test_breeze_lexicon_line_binds_sidecar_at_write(tmp_path) -> None:
     from pathlib import Path
 
     from src.arbiter_tts import tts_breeze_many
-    from src.audio_synth import _line_cache_valid
+    from src.audio_synth import line_job_cached
 
     common = subprocess.run(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -107,7 +107,7 @@ def test_breeze_lexicon_line_binds_sidecar_at_write(tmp_path) -> None:
     }
     tts_breeze_many([job], output_dir)
     assert out.stat().st_size > 1000
-    assert _line_cache_valid(out, display, synthesis, "narrator", "real-breeze-digest")
+    assert line_job_cached(job)
     bound = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
     assert bound == {
         "display_text": display,
@@ -123,13 +123,13 @@ def test_breeze_lexicon_line_binds_sidecar_at_write(tmp_path) -> None:
 # The real _write_job_wav path every engine slicer uses: a lexicon-bound job's
 # wav lands atomically and its provenance sidecar is bound at the same write
 # boundary — a batch failure afterwards can never strand a finished line
-# unbound (resume would delete it as untrusted). No mocks: real wav bytes,
+# unbound (resume would treat it as untrusted). No mocks: real wav bytes,
 # real files.
 def test_write_job_wav_binds_lexicon_sidecar_at_write_boundary(tmp_path) -> None:
     import json
 
     from src.arbiter_tts import _write_job_wav
-    from src.audio_synth import _line_cache_valid
+    from src.audio_synth import line_job_cached
 
     class _P:
         sampwidth = 2
@@ -147,7 +147,7 @@ def test_write_job_wav_binds_lexicon_sidecar_at_write_boundary(tmp_path) -> None
     _write_job_wav(job, b"\x00\x00" * 2000, _P, expected_frames=2000)
     assert line_path.stat().st_size >= 100
     assert not line_path.with_suffix(".wav.partial").exists()  # atomic temp cleaned by rename
-    assert _line_cache_valid(line_path, "Menolly sang a ballad.", "MEH-nol-lee sang a ballad.", "narrator", "digest-abc")
+    assert line_job_cached(job)
     bound = json.loads(line_path.with_suffix(".json").read_text(encoding="utf-8"))
     assert bound["lexicon_digest"] == "digest-abc"
     # a non-lexicon job (digest "") still writes the wav atomically but no sidecar

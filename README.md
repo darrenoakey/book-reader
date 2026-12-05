@@ -96,6 +96,38 @@ storyboard filmstrip, and inline playback of the audiobook and movie.
 - **LLM**: `src/llm.py` uses the machine-local configured primary; only failed ICMP reachability permits its verified loopback backup. Model identities and routing are in gitignored `local/config.toml`.
 - `local/config.toml` `[tts] engine = "breeze"` selects `breeze`, `kokoro`, or `qwen` (default Breeze).
 
+## Pronunciation across a series
+
+`pronunciation.json` contains approved `entries` from written spelling to TTS
+respelling. The nearest explicit entry for a spelling wins. Routing aliases
+and nicknames in cast metadata do not supply pronunciations.
+
+Only after confirming that two display names belong to the same character and
+should be spoken the same way, an editor can add `verified_same_spoken` to the
+child lexicon. Each spelling names its local cast ID, the linked ancestor
+project (relative to the child or absolute), that project's cast ID, and its
+canonical spelling. Both display names and an explicit ancestor pronunciation
+must exist. A declaration applies only to that production, and an explicit
+entry for the variant still wins. For example:
+
+```json
+{
+  "format": "pronunciation-lexicon-v1",
+  "entries": {},
+  "verified_same_spoken": {
+    "Qev-rin": {
+      "owner": "local-id",
+      "ancestor_project": "../parent-production",
+      "ancestor_owner": "ancestor-id",
+      "canonical": "Qevrin"
+    }
+  }
+}
+```
+
+This affects narration sent to TTS, not source scripts, display text or authored
+music. A hand-edited lexicon is pinned and will not be redrafted.
+
 ## Authored audiobook music
 
 A project can supply `music_assets.json` to use two existing WAV files instead

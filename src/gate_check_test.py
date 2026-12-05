@@ -68,6 +68,7 @@ def test_select_tests() -> None:
         "src/audio_synth_song_test.py",
         "src/data_recovery_test.py",
         "src/pronunciation_test.py",
+        "src/pronunciation_audio_test.py",
     )
     assert select_tests(["src/arbiter_tts.py", "src/arbiter_tts_test.py"]) == (
         "src/arbiter_tts_test.py",

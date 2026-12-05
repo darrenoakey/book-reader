@@ -1,8 +1,10 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 from src import tts_engine
@@ -14,8 +16,11 @@ from src.data_recovery import (
     is_data_error,
 )
 from src.media_tools import ffmpeg
+from src.pronunciation import Pronunciation, resolve_pronunciation
 
 SAMPLE_RATE = 24000
+PROTECTED_NARRATION_VERSION = 1
+_SENTENCE_GAP = re.compile(r"(?<=[.!?])\s+")
 
 
 # ##################################################################
@@ -67,7 +72,7 @@ def wav_duration(path: Path) -> float:
 # per-chapter manifest mapping every spoken line to its absolute start/end
 # second within the concatenated chapter wav — the movie storyboard aligns
 # scene boundaries to these line times.
-def write_timeline(chapter_wav: Path, line_meta: list[dict]) -> Path:
+def write_timeline(chapter_wav: Path, line_meta: list[dict], lex_digest: str | None = None) -> Path:
     timeline_path = chapter_wav.with_suffix(".timeline.json")
     entries = []
     cursor = 0.0
@@ -83,23 +88,39 @@ def write_timeline(chapter_wav: Path, line_meta: list[dict]) -> Path:
             }
         )
         cursor += dur
-    timeline_path.write_text(json.dumps({"chapter": chapter_wav.stem, "lines": entries}, indent=2), encoding="utf-8")
+    document = {"chapter": chapter_wav.stem, "lines": entries}
+    if lex_digest is not None:
+        document["lexicon_digest"] = lex_digest
+        document["raw_audio_sha256"] = _sha256_file(chapter_wav)
+    if any(meta.get("protected_narration") for meta in line_meta):
+        document["protected_narration_version"] = PROTECTED_NARRATION_VERSION
+    partial = timeline_path.with_suffix(".json.partial")
+    partial.write_text(json.dumps(document, indent=2), encoding="utf-8")
+    partial.replace(timeline_path)
     return timeline_path
 
 
 # ##################################################################
 # synthesize chapter
 # synthesize each script line via arbiter tts-clone with character ref WAVs
-def split_long_text(text: str, max_words: int = 35) -> list[str]:
-    """Split a long line into sentences each <= max_words. qwen3-tts has
-    max_new_tokens=2048 and a 600s inference timeout. With 16 concurrent jobs,
-    one slow job kills all 16, so we keep each call short (~35 words / ~200
-    chars) to keep generation under ~30s."""
+def split_long_text(
+    text: str, max_words: int = 35, *, protected: Iterable[tuple[int, int, str]] = (),
+) -> list[str]:
+    """Batch sentences around a soft word limit without cutting source matches."""
     if len(text.split()) <= max_words:
         return [text]
-    import re
-
-    sentences = re.split(r"(?<=[.!?])\s+", text)
+    spans = iter(protected)
+    span = next(spans, None)
+    sentences = []
+    cursor = 0
+    for gap in _SENTENCE_GAP.finditer(text):
+        while span is not None and span[1] <= gap.start():
+            span = next(spans, None)
+        if span is not None and span[0] < gap.end():
+            continue
+        sentences.append(text[cursor:gap.start()])
+        cursor = gap.end()
+    sentences.append(text[cursor:])
     chunks: list[str] = []
     cur: list[str] = []
     cur_words = 0
@@ -117,20 +138,141 @@ def split_long_text(text: str, max_words: int = 35) -> list[str]:
     return chunks
 
 
+
+def _narration_pieces(text: str, pronunciation: Pronunciation) -> list[str]:
+    return split_long_text(text, protected=pronunciation.replacements(text))
+
+
+def _legacy_narration_current(script: Path, timeline: dict, pronunciation: Pronunciation) -> bool:
+    """Migrate only chapters that can contain a cut name or unbound spoken lyrics."""
+    if timeline.get("protected_narration_version") == PROTECTED_NARRATION_VERSION:
+        return True
+    songs = 0
+    with script.open(encoding="utf-8") as handle:
+        for raw in handle:
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue  # Same quarantine as plan_chapter.
+            if not isinstance(entry, dict) or len(entry) != 1:
+                continue
+            value = next(iter(entry.values()))
+            if isinstance(value, dict) and "song" in value:
+                songs += 1
+            elif pronunciation.digest and isinstance(value, str):
+                legacy = split_long_text(value)
+                if len(legacy) > 1 and legacy != _narration_pieces(value, pronunciation):
+                    return False
+    if not songs:
+        return True
+    lines = timeline.get("lines")
+    return isinstance(lines, list) and songs == sum(
+        isinstance(line, dict)
+        and str(line.get("speaker", "")).endswith(" (song)")
+        and str(line.get("text", "")).startswith("[song: ")
+        for line in lines
+    )
+
 def synthesize_chapter(
     script_path: Path, audio_dir: Path, voices_dir: Path, speaker_set: set[str], ledger: RecoveryLedger | None = None
 ) -> Path:
+    pronunciation = resolve_pronunciation(audio_dir.parent)
     chapter_wav = audio_dir / f"{script_path.stem}.wav"
-    # Idempotent: a finished chapter wav is authoritative — never resynthesize
-    # or overwrite it. Its timeline was written when it was created.
-    if chapter_wav.exists():
+    if _chapter_cache_current(chapter_wav, pronunciation.digest, allow_missing_timeline=True,
+                              script=script_path, pronunciation=pronunciation):
         return chapter_wav
-    chapter_wav, line_paths, jobs, line_meta = plan_chapter(script_path, audio_dir, voices_dir, speaker_set, ledger)
-    if jobs:
-        tts_engine.synthesize_jobs(jobs, audio_dir.parent)
-    concat_wavs(line_paths, chapter_wav)
-    write_timeline(chapter_wav, line_meta)
+    chapter_wav, line_paths, jobs, line_meta = plan_chapter(
+        script_path, audio_dir, voices_dir, speaker_set, ledger, pronunciation=pronunciation
+    )
+    _synthesize_pending(jobs, audio_dir.parent)
+    _publish_chapter(chapter_wav, line_paths, line_meta, pronunciation.digest)
     return chapter_wav
+
+
+def _chapter_cache_current(
+    chapter_wav: Path, digest: str, *, allow_missing_timeline: bool = False,
+    script: Path | None = None, pronunciation: Pronunciation | None = None,
+) -> bool:
+    if not chapter_wav.is_file() or chapter_wav.with_suffix(".timeline.pending").exists():
+        return False
+    try:
+        bound = json.loads(chapter_wav.with_suffix(".timeline.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if not allow_missing_timeline or digest:
+            return False
+        bound = {}
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(bound, dict) and bound.get("lexicon_digest", "") == digest
+        and (script is None or pronunciation is None or _legacy_narration_current(script, bound, pronunciation))
+    )
+
+
+def _publish_chapter(chapter_wav: Path, lines: list[Path], line_meta: list[dict], digest: str) -> None:
+    # Keep the previous WAV until ffmpeg has succeeded. The marker makes an
+    # interruption between the two file replacements an untrusted cache hit.
+    pending = chapter_wav.with_suffix(".timeline.pending")
+    timeline = chapter_wav.with_suffix(".timeline.json")
+    protected = any(meta.get("protected_narration") for meta in line_meta)
+    if not (digest or protected) and chapter_wav.is_file() and not (timeline.exists() or pending.exists()):
+        # Same legacy behavior: recover timings without replacing finished audio.
+        write_timeline(chapter_wav, line_meta)
+        return
+    bound = bool(digest or protected or pending.exists())
+    if not bound and timeline.is_file():
+        # A stale receipt can also be caused by removing the last lexicon.
+        bound = not _chapter_cache_current(chapter_wav, digest)
+    with tempfile.TemporaryDirectory(dir=chapter_wav.parent) as temp:
+        partial = Path(temp) / chapter_wav.name
+        concat_wavs(lines, partial)
+        pending.touch()
+        partial.replace(chapter_wav)
+        write_timeline(chapter_wav, line_meta, digest if bound else None)
+        pending.unlink()
+
+
+def pronunciation_cache_current(
+    output_dir: Path, digest: str | None = None, max_chapters: int = 0,
+    *, pronunciation: Pronunciation | None = None,
+) -> bool:
+    """Check pronunciation before honoring the pipeline's completed-audio marker."""
+    pronunciation = pronunciation or resolve_pronunciation(output_dir)
+    if digest is None:
+        digest = pronunciation.digest
+    audio_dir = output_dir / "audio"
+    scripts = sorted((output_dir / "script").glob("*.jsonl"))
+    if max_chapters > 0:
+        scripts = scripts[:max_chapters]
+    chapters = [audio_dir / f"{script.stem}.wav" for script in scripts]
+    if digest:
+        return bool(chapters) and all(
+            _chapter_cache_current(chapter, digest, script=script, pronunciation=pronunciation)
+            for chapter, script in zip(chapters, scripts, strict=True)
+        )
+    # Keep the lexicon-free legacy shortcut, except for existing bound or
+    # interrupted chapters. Check only the selected export when limited.
+    if max_chapters > 0 and chapters:
+        timelines = [chapter.with_suffix(".timeline.json") for chapter in chapters]
+        markers = [chapter.with_suffix(".timeline.pending") for chapter in chapters]
+    else:
+        timelines = list(audio_dir.glob("*.timeline.json"))
+        markers = list(audio_dir.glob("*.timeline.pending"))
+    for timeline in timelines:
+        try:
+            document = json.loads(timeline.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return False
+        if not isinstance(document, dict) or document.get("lexicon_digest"):
+            return False
+    return not any(marker.exists() for marker in markers) and all(
+        not chapter.is_file() or _chapter_cache_current(
+            chapter, digest, allow_missing_timeline=True, script=script, pronunciation=pronunciation,
+        )
+        for chapter, script in zip(chapters, scripts, strict=True)
+    )
 
 
 # ##################################################################
@@ -153,6 +295,7 @@ def _plan_song_line(
     line_meta: list[dict],
     jobs: list[dict],
     sub_idx: int,
+    pronunciation: Pronunciation,
 ) -> None:
     from src import music_gen
 
@@ -256,6 +399,7 @@ def _plan_song_line(
                 "index": sub_idx,
                 "speaker": f"{speaker} (song)",
                 "text": f"[song: {title}]",
+                "protected_narration": True,
                 "path": line_path,
             }
         )
@@ -263,13 +407,33 @@ def _plan_song_line(
 
     # narrator recourse: narrate the lyrics per line so the words are still heard.
     narrate_speaker = speaker if speaker in speaker_set else "narrator"
-    for piece in split_long_text(lyrics.replace("\n", " ")):
+    _plan_song_fallback(
+        lyrics, sid, narrate_speaker, work_dir, line_paths, line_meta, jobs, sub_idx, pronunciation,
+    )
+
+
+def _plan_song_fallback(
+    lyrics: str, song_id: str, speaker: str, work_dir: Path, line_paths: list[Path],
+    line_meta: list[dict], jobs: list[dict], sub_idx: int, pronunciation: Pronunciation,
+) -> None:
+    for piece in _narration_pieces(lyrics, pronunciation):
         line_path = work_dir / f"{sub_idx:05d}.wav"
         line_paths.append(line_path)
-        line_meta.append({"index": sub_idx, "speaker": narrate_speaker, "text": piece, "path": line_path})
+        line_meta.append({
+            "index": sub_idx, "speaker": speaker, "text": piece, "path": line_path,
+            "protected_narration": True,
+        })
         sub_idx += 1
-        if not (line_path.exists() and line_path.stat().st_size >= 100):
-            jobs.append({"speaker": narrate_speaker, "text": piece, "output_path": line_path})
+        job = {
+            "speaker": speaker,
+            "text": pronunciation.render(piece),
+            "output_path": line_path,
+            "display_text": piece,
+            "lexicon_digest": pronunciation.digest,
+            "narrated_song_id": song_id,
+        }
+        if not line_job_cached(job):
+            jobs.append(job)
 
 
 # ##################################################################
@@ -277,17 +441,12 @@ def _plan_song_line(
 # build the list of line paths and per-line jobs for one chapter; nothing
 # submitted here, so the caller can group jobs across chapters by speaker
 def plan_chapter(
-    script_path: Path, audio_dir: Path, voices_dir: Path, speaker_set: set[str], ledger: RecoveryLedger | None = None
+    script_path: Path, audio_dir: Path, voices_dir: Path, speaker_set: set[str], ledger: RecoveryLedger | None = None,
+    *, pronunciation: Pronunciation | None = None,
 ) -> tuple[Path, list[Path], list[dict], list[dict]]:
-    from src.pronunciation import lexicon_digest, pronounce_text
-
-    # The production lexicon (human-editable pronunciation.json) is applied
-    # ONLY to synthesis input; display text and script JSONL keep the author's
-    # spelling. Its content digest is bound into every line-WAV cache identity
-    # BEFORE the existence shortcut below, so editing a respelling rebuilds
-    # exactly the affected audio instead of silently reusing stale wavs.
-    project = audio_dir.parent
-    lex_digest = lexicon_digest(project)
+    # Bind text and cache identity to the same validated series snapshot.
+    pronunciation = pronunciation or resolve_pronunciation(audio_dir.parent)
+    lex_digest = pronunciation.digest
     chapter_name = script_path.stem
     chapter_wav = audio_dir / f"{chapter_name}.wav"
     frozen_meta_path = script_path.with_name(script_path.name + ".hour.meta.json")
@@ -307,6 +466,7 @@ def plan_chapter(
     jobs: list[dict] = []
     sub_idx = 0
     raw_index = 0
+    after_song = False
     ledger = ledger or RecoveryLedger(audio_dir.parent)
 
     def quarantine(line_number: int, code: str, message: str, raw: str) -> None:
@@ -354,8 +514,10 @@ def plan_chapter(
                     line_meta=line_meta,
                     jobs=jobs,
                     sub_idx=sub_idx,
+                    pronunciation=pronunciation,
                 )
                 sub_idx = len(line_paths)
+                after_song = True
                 raw_index += 1
                 continue
             text = value
@@ -373,36 +535,44 @@ def plan_chapter(
                     raw,
                 )
                 continue
-            for piece in split_long_text(text):
+            pieces = _narration_pieces(text, pronunciation)
+            protected = pieces != split_long_text(text)
+            for piece in pieces:
                 line_path = work_dir / f"{sub_idx:05d}.wav"
-                synthesis_text = pronounce_text(piece, project) if lex_digest else piece
-                if lex_digest and not _line_cache_valid(line_path, piece, synthesis_text, speaker, lex_digest):
-                    # stale or unbound line wav: remove it AND any old sidecar so
-                    # the re-synthesized audio is rebound only after it exists.
-                    line_path.unlink(missing_ok=True)
-                    line_path.with_suffix(".json").unlink(missing_ok=True)
+                job = {
+                    "speaker": speaker,
+                    "text": pronunciation.render(piece),
+                    "output_path": line_path,
+                    "display_text": piece,
+                    "lexicon_digest": lex_digest,
+                }
+                if after_song:
+                    # A sung asset and its narration fallback can take different
+                    # numbers of slots. Never accept position-only hits after it.
+                    job["require_provenance"] = True
+                cached = line_job_cached(job)
                 legacy_path = legacy_work_dir / f"{sub_idx:05d}.wav"
                 if (
-                    is_remapped_frozen
+                    not cached
+                    and is_remapped_frozen
                     and raw_index not in remapped_lines
-                    and legacy_path.is_file()
                     and not line_path.exists()
+                    and line_job_cached({**job, "output_path": legacy_path})
                 ):
+                    legacy_sidecar = legacy_path.with_suffix(".json")
+                    sidecar = line_path.with_suffix(".json")
+                    if legacy_sidecar.is_file() and not sidecar.exists():
+                        os.link(legacy_sidecar, sidecar)
                     os.link(legacy_path, line_path)
+                    cached = line_job_cached(job)
                 line_paths.append(line_path)
-                line_meta.append({"index": sub_idx, "speaker": speaker, "text": piece, "path": line_path})
+                meta = {"index": sub_idx, "speaker": speaker, "text": piece, "path": line_path}
+                if protected:
+                    meta["protected_narration"] = True
+                line_meta.append(meta)
                 sub_idx += 1
-                if not (line_path.exists() and line_path.stat().st_size >= 100):
-                    jobs.append(
-                        {
-                            "speaker": speaker,
-                            "text": synthesis_text,
-                            "output_path": line_path,
-                            # display binding for the post-synthesis sidecar
-                            "display_text": piece,
-                            "lexicon_digest": lex_digest,
-                        }
-                    )
+                if not cached:
+                    jobs.append(job)
             raw_index += 1
     if not line_paths:
         raise DataIssue(
@@ -461,19 +631,30 @@ def _write_song_line_sidecar(line_path: Path, sid: str, derived_version: int, pl
 # the lexicon content digest. Any edit to a respelling (or the text/speaker)
 # invalidates the cached wav before it can be reused; the job then re-synthesizes
 # and the sidecar is rewritten with the new identity.
-def _line_cache_valid(line_path: Path, display_text: str, synthesis_text: str, speaker: str, lex_digest: str) -> bool:
+def line_job_cached(job: dict) -> bool:
+    line_path = job["output_path"]
+    lex_digest = job.get("lexicon_digest", "")
     if not (line_path.exists() and line_path.stat().st_size >= 100):
         return False
     sidecar = line_path.with_suffix(".json")
+    song_fallback = "narrated_song_id" in job
+    if not (lex_digest or song_fallback or job.get("require_provenance")) and (
+        "display_text" not in job or not sidecar.exists()
+    ):
+        return True
     try:
         bound = json.loads(sidecar.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     return (
-        bound.get("display_text") == display_text
-        and bound.get("synthesis_text") == synthesis_text
-        and bound.get("speaker") == speaker
+        isinstance(bound, dict)
+        and "display_text" in job
+        and bound.get("display_text") == job["display_text"]
+        and bound.get("synthesis_text") == job["text"]
+        and bound.get("speaker") == job["speaker"]
         and bound.get("lexicon_digest") == lex_digest
+        and bound.get("narrated_song_id") == job.get("narrated_song_id")
+        and (not song_fallback or bound.get("wav_sha256") == _sha256_file(line_path))
     )
 
 
@@ -498,27 +679,30 @@ def write_line_wav(line_path: Path, frames: bytes, params, job: dict | None = No
         w.setsampwidth(params.sampwidth)
         w.setframerate(params.framerate)
         w.writeframes(frames)
+    digest = job.get("lexicon_digest", "") if job is not None else ""
+    bound = job is not None and "display_text" in job and (
+        digest or "narrated_song_id" in job or job.get("require_provenance") or line_path.with_suffix(".json").exists()
+    )
+    if bound:
+        # Revoke the old binding only after validating and writing the new
+        # PCM; never unlink stale audio or trust it during an interrupted swap.
+        _write_line_sidecar(line_path, {})
     partial.replace(line_path)
-    if job is not None and job.get("lexicon_digest"):
-        _write_line_sidecar(line_path, job["display_text"], job["text"], job["speaker"], job["lexicon_digest"])
+    if bound:
+        identity = {
+            "display_text": job["display_text"], "synthesis_text": job["text"],
+            "speaker": job["speaker"], "lexicon_digest": digest,
+        }
+        if "narrated_song_id" in job:
+            identity["narrated_song_id"] = job["narrated_song_id"]
+            identity["wav_sha256"] = _sha256_file(line_path)
+        _write_line_sidecar(line_path, identity)
 
 
-def _write_line_sidecar(line_path: Path, display_text: str, synthesis_text: str, speaker: str, lex_digest: str) -> None:
+def _write_line_sidecar(line_path: Path, document: dict) -> None:
     sidecar = line_path.with_suffix(".json")
     partial = sidecar.with_suffix(".json.partial")
-    partial.write_text(
-        json.dumps(
-            {
-                "display_text": display_text,
-                "synthesis_text": synthesis_text,
-                "speaker": speaker,
-                "lexicon_digest": lex_digest,
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    partial.write_text(json.dumps(document, indent=2, ensure_ascii=False), encoding="utf-8")
     partial.replace(sidecar)
 
 
@@ -528,6 +712,14 @@ def _write_line_sidecar(line_path: Path, display_text: str, synthesis_text: str,
 # finished wav's provenance sidecar the moment its bytes land, so an
 # interrupted run leaves completed lines as valid cache hits for resume —
 # then assemble each chapter wav in original order
+def _synthesize_pending(jobs: list[dict], output_dir: Path) -> None:
+    if jobs:
+        tts_engine.synthesize_jobs(jobs, output_dir)
+    for job in jobs:
+        if not line_job_cached(job):
+            raise OperationalError("unbound_line_audio", f"untrusted synthesized line: {job['output_path']}")
+
+
 def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Path]:
     from src.voice_assets import require_audio_binding
 
@@ -546,24 +738,27 @@ def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Pat
     if max_chapters > 0:
         script_files = script_files[:max_chapters]
 
-    # Phase 1: plan every chapter without submitting anything. Chapters whose
-    # wav AND timeline already exist are fully done — skip them entirely.
+    # Phase 1: plan without submitting, using one pronunciation snapshot for
+    # both cache checks and synthesis text throughout this run.
+    pronunciation = resolve_pronunciation(output_dir)
     plans: list[tuple[Path, Path, list[Path], list[dict]]] = []  # (script, chapter_wav, line_paths, line_meta)
     all_jobs: list[dict] = []
     created: list[Path] = []
     for script_path in script_files:
         chapter_wav = audio_dir / f"{script_path.stem}.wav"
-        if chapter_wav.exists() and chapter_wav.with_suffix(".timeline.json").exists():
+        if _chapter_cache_current(chapter_wav, pronunciation.digest, script=script_path, pronunciation=pronunciation):
             created.append(chapter_wav)
             continue
         try:
             chapter_wav, line_paths, jobs, line_meta = plan_chapter(
-                script_path, audio_dir, voices_dir, speaker_set, ledger
+                script_path, audio_dir, voices_dir, speaker_set, ledger, pronunciation=pronunciation
             )
         except Exception as error:
             if not is_data_error(error):
                 raise
             ledger.record_error("audio", script_path.name, error, checkpoint={"chapter": script_path.stem})
+            if chapter_wav.exists():
+                raise OperationalError("stale_chapter_audio", f"cannot refresh stale chapter audio: {chapter_wav}") from error
             continue
         plans.append((script_path, chapter_wav, line_paths, line_meta))
         all_jobs.extend(jobs)
@@ -573,18 +768,14 @@ def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Pat
     # speaker, lexicon_digest) and the engine binds its sidecar AT THE WRITE
     # BOUNDARY, the moment its wav bytes land — so a batch failure or
     # interruption after thousands of lines can never strand finished wavs
-    # unbound (resume would delete them as untrusted). No post-hoc rebinding
+    # unbound (resume would treat them as untrusted). No post-hoc rebinding
     # happens here: a wav that reached disk without its sidecar is of unknown
     # origin and is re-synthesized, never blessed after the fact.
-    if all_jobs:
-        tts_engine.synthesize_jobs(all_jobs, output_dir)
+    _synthesize_pending(all_jobs, output_dir)
 
     # Phase 3: concatenate each chapter from its (now complete) line wavs and
     # write the per-line timing manifest the movie storyboard aligns to.
-    for script_path, chapter_wav, line_paths, line_meta in plans:
-        if not chapter_wav.exists():
-            concat_wavs(line_paths, chapter_wav)
-        if not chapter_wav.with_suffix(".timeline.json").exists():
-            write_timeline(chapter_wav, line_meta)
+    for _, chapter_wav, line_paths, line_meta in plans:
+        _publish_chapter(chapter_wav, line_paths, line_meta, pronunciation.digest)
         created.append(chapter_wav)
     return created

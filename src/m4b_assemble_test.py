@@ -351,11 +351,16 @@ def test_assembled_synthetic_chapter_end_to_end(tmp_path: Path, monkeypatch: pyt
     audiobook_verify passes on the assembled M4B."""
     import base64
     import wave
+    from types import SimpleNamespace
 
     import numpy as np
 
     from src import audio_synth, m4b_assemble, music_gen, tts_engine
-    from src.audiobook_verify import expectation_from_audio, verify_audiobook, write_manifest
+    from src.audiobook_verify import (
+        expectation_from_audio,
+        verify_audiobook,
+        write_manifest,
+    )
 
     project = tmp_path / "synthetic_book"
     (project / "script").mkdir(parents=True)
@@ -470,7 +475,9 @@ def test_assembled_synthetic_chapter_end_to_end(tmp_path: Path, monkeypatch: pyt
                 dur = 0.8 if job["text"].strip().startswith("Chapter") else 1.2
                 freq = 440.0
             tt = np.arange(round(dur * sr), dtype=np.float32) / sr
-            write_wav(out_path, 0.25 * np.sin(2.0 * np.pi * freq * tt))
+            pcm = np.round(0.25 * np.sin(2.0 * np.pi * freq * tt) * 32767.0).astype("<i2")
+            params = SimpleNamespace(nchannels=1, sampwidth=2, framerate=sr)
+            audio_synth.write_line_wav(out_path, pcm.tobytes(), params, job)
 
     monkeypatch.setattr(tts_engine, "voices_ready", lambda _d: True)
     monkeypatch.setattr(tts_engine, "speaker_set", lambda _d: {"narrator", "menolly"})

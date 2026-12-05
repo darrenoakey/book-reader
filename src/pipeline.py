@@ -9,10 +9,10 @@ from pathlib import Path
 from colorama import Fore, Style, init
 
 from src import tts_engine
-from src.audio_synth import synthesize_all_chapters
+from src.audio_synth import pronunciation_cache_current, synthesize_all_chapters
 from src.character_analysis import analyze_characters_sync
 from src.epub_extract import get_output_dir
-from src.m4b_assemble import assemble_m4b
+from src.m4b_assemble import assemble_m4b, m4b_has_pronunciation_binding
 from src.movie_assemble import DEFAULT_RESOLUTION, assemble_movie, movie_has_resolution
 from src.movie_images import generate_character_refs, generate_scene_images
 from src.movie_storyboard import build_storyboard
@@ -322,15 +322,15 @@ def _run_pipeline_locked(
     from src.voice_assets import require_audio_binding
 
     require_audio_binding(output_dir, output_dir / "audio", tts_engine.engine_name())
-    from src.pronunciation import ensure_lexicon
+    from src.pronunciation import ensure_lexicon, lexicon_digest
 
-    # Idempotent pronunciation lexicon draft (human-editable afterwards); a
-    # completed-audio return never pays for it twice.
-    if not is_step_complete(output_dir, "audio"):
-        ensure_lexicon(output_dir)
-    if is_step_complete(output_dir, "audio"):
+    audio_complete = is_step_complete(output_dir, "audio")
+    audio_current = audio_complete and pronunciation_cache_current(output_dir)
+    if audio_current:
         print_skip("Audio already synthesized")
     else:
+        if not audio_complete:
+            ensure_lexicon(output_dir)
         with _time_step(output_dir, "audio"):
             audio_files = synthesize_all_chapters(output_dir)
         print_done(f"Synthesized {len(audio_files)} audio segments")
@@ -347,7 +347,11 @@ def _run_pipeline_locked(
             m4b_path = assemble_m4b(output_dir, title, author, require_generated_cover=True, generate_music_assets=True)
         print_done(f"Audiobook {m4b_path.name}")
         mark_step_complete(output_dir, "m4b")
-    elif is_step_complete(output_dir, "m4b"):
+    elif (
+        audio_current and is_step_complete(output_dir, "m4b")
+        and not m4b_has_pronunciation_binding(output_dir)
+        and not lexicon_digest(output_dir)
+    ):
         print_skip("M4B already assembled")
         m4b_path = output_dir / f"{output_dir.name}.m4b"
     else:

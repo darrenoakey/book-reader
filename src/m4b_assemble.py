@@ -8,6 +8,7 @@ from pathlib import Path
 
 from src import tts_engine
 from src.media_tools import ffmpeg, ffprobe
+from src.pronunciation import Pronunciation, resolve_pronunciation
 
 PAUSE_BETWEEN_CHAPTERS_SEC = 3.0
 PAUSE_AFTER_CHIME_SEC = 0.5
@@ -271,30 +272,38 @@ def apply_intro_bed(output_dir: Path) -> None:
         except music_gen.MusicGenerationError as error:
             print(f"  intro bed unavailable, omitting it ({error})")
             return
-        tmp = intro_wav.with_name(".00-intro.bed.wav")
-        try:
-            duck_mix(intro_wav, bed, tmp)
-            tmp.replace(intro_wav)
-        finally:
-            tmp.unlink(missing_ok=True)
-        return
-
-    bed = assets["intro_bed"]
-    receipt_path = output_dir / "intro_bed_receipt.json"
+        receipt_path = output_dir / "generated_intro_bed_receipt.json"
+    else:
+        bed = assets["intro_bed"]
+        receipt_path = output_dir / "intro_bed_receipt.json"
     current = _sha256(intro_wav)
     rate, frames = _wav_info(intro_wav)
     recipe = {"version": 1, "bed_volume": 0.35, "fade_out": 2.0, "sample_rate": rate,
               "frames": frames, "algorithm": "duck_mix-v1"}
     binding = {"bed_sha256": _sha256(bed), "recipe": recipe}
+
+    pronunciation = resolve_pronunciation(output_dir)
+    digest = pronunciation.digest
     if receipt_path.exists():
         try:
             receipt = json.loads(receipt_path.read_text())
-            if not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in binding.items()):
+            if not isinstance(receipt, dict) or receipt.get("bed_sha256") != binding["bed_sha256"]:
                 raise ValueError("intro bed binding changed")
-            if current == receipt["mixed_sha256"]:
+            same_recipe = receipt.get("recipe") == recipe
+            if same_recipe and current == receipt["mixed_sha256"]:
                 return
-            if current != receipt["input_sha256"]:
-                raise ValueError("intro does not match its receipt")
+            if not same_recipe or current != receipt["input_sha256"]:
+                # Accept a replacement only when the audio stage bound these
+                # bytes as fresh, unmixed chapter output for this lexicon.
+                timeline = json.loads(intro_wav.with_suffix(".timeline.json").read_text())
+                if (
+                    not isinstance(timeline, dict)
+                    or intro_wav.with_suffix(".timeline.pending").exists()
+                    or timeline.get("lexicon_digest") != digest
+                    or timeline.get("raw_audio_sha256") != current
+                    or current == receipt["mixed_sha256"]
+                ):
+                    raise ValueError("intro does not match its receipt")
         except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
             raise ValueError("invalid intro bed receipt") from error
     with tempfile.TemporaryDirectory(dir=output_dir, prefix=".intro-mix-") as directory:
@@ -309,7 +318,7 @@ def apply_intro_bed(output_dir: Path) -> None:
         )
         if result.returncode or _wav_info(exact) != (rate, frames):
             raise RuntimeError(f"intro bed frame correction failed: {result.stderr}")
-        receipt = {**binding, "input_sha256": current, "mixed_sha256": _sha256(exact)}
+        receipt = {**binding, "input_sha256": current, "mixed_sha256": _sha256(exact), "lexicon_digest": digest}
         pending = work / "receipt.json"
         pending.write_text(json.dumps(receipt, indent=2) + "\n")
         pending.replace(receipt_path)
@@ -507,75 +516,90 @@ def _announcement_text(title: str, chapter_name: str, chapter_file: Path | None 
     return f"{title}. {chapter_name}."
 
 
-def _announce_cache_valid(announce_path: Path, announce_text: str) -> bool:
+def _announce_identity(text: str, pronunciation: Pronunciation) -> dict:
+    identity = {"version": ANNOUNCEMENT_CACHE_VERSION, "speaker": "narrator", "text": text}
+    synthesis_text = pronunciation.render(text)
+    if synthesis_text != text:
+        # Keep the established identity for unaffected announcements, including
+        # authored M4B builds. Only newly respelled audio needs a new binding.
+        identity.update(synthesis_text=synthesis_text, lexicon_digest=pronunciation.digest)
+    return identity
+
+
+def _announce_receipt(announce_path: Path) -> dict:
+    try:
+        bound = json.loads(announce_path.with_suffix(".json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return bound if isinstance(bound, dict) else {}
+
+
+def _announce_cache_valid(announce_path: Path, identity: dict) -> bool:
     if not (announce_path.is_file() and announce_path.stat().st_size >= 100):
         return False
-    sidecar = announce_path.with_suffix(".json")
-    try:
-        bound = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return (
-        isinstance(bound, dict)
-        and bound.get("version") == ANNOUNCEMENT_CACHE_VERSION
-        and bound.get("speaker") == "narrator"
-        and bound.get("text") == announce_text
-    )
+    receipt = _announce_receipt(announce_path)
+    if "synthesis_text" in identity:
+        return receipt == {**identity, "wav_sha256": _sha256(announce_path)}
+    return receipt == identity
 
 
-def _write_announce_sidecar(announce_path: Path, announce_text: str) -> None:
-    sidecar = announce_path.with_suffix(".json")
-    partial = sidecar.with_suffix(".json.partial")
-    partial.write_text(
-        json.dumps(
-            {
-                "version": ANNOUNCEMENT_CACHE_VERSION,
-                "speaker": "narrator",
-                "text": announce_text,
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    partial.replace(sidecar)
+def _announce_needs_binding(identity: dict, receipt: dict) -> bool:
+    # If a respelling is removed, don't keep using the previously affected file.
+    return "synthesis_text" in identity or "synthesis_text" in receipt
+
+
+def _announcement_plan(title: str, chapter_files: list[Path], pronunciation: Pronunciation) -> dict[Path, dict]:
+    plan = {}
+    for chapter in chapter_files:
+        chapter_name = chapter.stem.split("-", 1)[-1].replace("_", " ").title()
+        if chapter_name.lower() != "intro":
+            plan[chapter.with_suffix(".announce.wav")] = _announce_identity(
+                _announcement_text(title, chapter_name, chapter), pronunciation,
+            )
+    return plan
+
+
+def _synthesize_announcements(output_dir: Path, plan: dict[Path, dict]) -> None:
+    if not tts_engine.voices_ready(output_dir):
+        return
+    audio_dir = output_dir / "audio"
+    generate_chime(audio_dir / "chime.wav")
+    pending = {path: identity for path, identity in plan.items() if not _announce_cache_valid(path, identity)}
+    if not pending:
+        return
+    from src.audiobook_request import write_json
+
+    # Stage replacements so failed synthesis does not destroy an existing WAV
+    # or allow its old bytes to be blessed with the new pronunciation metadata.
+    with tempfile.TemporaryDirectory(dir=audio_dir) as temp:
+        staging = Path(temp)
+        jobs = [
+            {"speaker": "narrator", "text": identity.get("synthesis_text", identity["text"]),
+             "output_path": staging / path.name}
+            for path, identity in pending.items()
+        ]
+        print(f"  Generating {len(jobs)} announcements via {tts_engine.engine_name()}...")
+        tts_engine.synthesize_jobs(jobs, output_dir)
+        for path, identity in pending.items():
+            wav = staging / path.name
+            if not (wav.is_file() and wav.stat().st_size >= 100):
+                raise ValueError(f"announcement synthesis did not produce audio: {path.name}")
+            sidecar = path.with_suffix(".json")
+            bound = {**identity, "wav_sha256": _sha256(wav)} if "synthesis_text" in identity else identity
+            # Keep the pending receipt visibly bound if replacing a respelled
+            # announcement with raw speech; an interruption must not trust it.
+            write_json(sidecar, {"synthesis_text": None} if _announce_needs_binding(
+                identity, _announce_receipt(path),
+            ) else {})
+            wav.replace(path)
+            write_json(sidecar, bound)
 
 
 # ##################################################################
 # generate all announcements
 # create chime and per-chapter narrator announcement wavs via the TTS engine
 def generate_all_announcements(output_dir: Path, title: str, chapter_files: list[Path]) -> None:
-    audio_dir = output_dir / "audio"
-    if not tts_engine.voices_ready(output_dir):
-        return
-    chime_path = audio_dir / "chime.wav"
-    generate_chime(chime_path)
-    jobs = []
-    for chapter_file in chapter_files:
-        chapter_name = chapter_file.stem.split("-", 1)[-1].replace("_", " ").title()
-        if chapter_name.lower() == "intro":
-            continue
-        announce_path = audio_dir / f"{chapter_file.stem}.announce.wav"
-        announce_text = _announcement_text(title, chapter_name, chapter_file)
-        if _announce_cache_valid(announce_path, announce_text):
-            continue
-        announce_path.unlink(missing_ok=True)
-        announce_path.with_suffix(".json").unlink(missing_ok=True)
-        jobs.append(
-            {
-                "speaker": "narrator",
-                "text": announce_text,
-                "output_path": announce_path,
-            }
-        )
-    if jobs:
-        print(f"  Generating {len(jobs)} announcements via {tts_engine.engine_name()}...")
-        tts_engine.synthesize_jobs(jobs, output_dir)
-        for job in jobs:
-            out_path = Path(job["output_path"])
-            if out_path.is_file() and out_path.stat().st_size >= 100:
-                _write_announce_sidecar(out_path, job["text"])
+    _synthesize_announcements(output_dir, _announcement_plan(title, chapter_files, resolve_pronunciation(output_dir)))
 
 
 # ##################################################################
@@ -669,6 +693,56 @@ def write_chapter_metadata(chapters: list[dict], output_path: Path) -> None:
 # ##################################################################
 # assemble m4b
 # create final m4b audiobook with chapter markers
+PRONUNCIATION_M4B_RECEIPT = "m4b_pronunciation.json"
+
+
+def m4b_has_pronunciation_binding(output_dir: Path) -> bool:
+    if (output_dir / PRONUNCIATION_M4B_RECEIPT).exists():
+        return True
+    for timeline in (output_dir / "audio").glob("*.timeline.json"):
+        try:
+            document = json.loads(timeline.read_text())
+        except (OSError, ValueError):
+            continue  # stale timelines are rejected separately
+        if isinstance(document, dict) and "lexicon_digest" in document:
+            return True
+    return False
+
+
+def _m4b_pronunciation_inputs(
+    digest: str, chapters: list[Path], max_chapters: int, announcements: dict[Path, dict],
+) -> dict:
+    ordered = []
+    for wav in chapters:
+        timeline = wav.with_suffix(".timeline.json")
+        ordered.append([wav.name, _sha256(wav), _sha256(timeline) if timeline.is_file() else None])
+    inputs = {"lexicon_digest": digest, "max_chapters": max_chapters, "chapters": ordered}
+    bound = [
+        [path.name, identity, _sha256(path) if _announce_cache_valid(path, identity) else None]
+        for path, identity in announcements.items()
+        if _announce_needs_binding(identity, _announce_receipt(path))
+    ]
+    if bound:
+        inputs["announcements"] = bound
+    return inputs
+
+
+def _m4b_pronunciation_current(receipt: Path, m4b_path: Path, inputs: dict | None) -> bool:
+    if inputs is None:
+        return True
+    try:
+        if json.loads(receipt.read_text()) != {**inputs, "m4b_sha256": _sha256(m4b_path)}:
+            return False
+        # Builds without prepared voices may omit a respelled announcement,
+        # but must not keep omitting it once the narrator is available.
+        return not (
+            any(wav_hash is None for _, _, wav_hash in inputs.get("announcements", ()))
+            and tts_engine.voices_ready(receipt.parent)
+        )
+    except (OSError, ValueError):
+        return False
+
+
 def assemble_m4b(
     output_dir: Path,
     title: str,
@@ -688,6 +762,35 @@ def assemble_m4b(
     book_name = output_dir.name
     m4b_path = output_dir / f"{book_name}.m4b"
     manifest = output_dir / AUDIOBOOK_ASSEMBLY_NAME
+    from src.audio_synth import pronunciation_cache_current
+
+    chapter_files = sorted(
+        f
+        for f in audio_dir.glob("*.wav")
+        if not f.stem.endswith(".announce") and f.stem not in {"chime", "stinger"}
+        and (authored is None or (not f.name.startswith(".") and f.resolve() not in authored.values()))
+    )
+    if max_chapters > 0:
+        chapter_files = chapter_files[:max_chapters]
+    pronunciation_path = output_dir / PRONUNCIATION_M4B_RECEIPT
+    pronunciation = resolve_pronunciation(output_dir)
+    digest = pronunciation.digest
+    pronunciation_inputs = None
+    pronunciation_bound = bool(digest or m4b_has_pronunciation_binding(output_dir))
+    if pronunciation_bound:
+        # Validate and assemble the same ordered chapter set. An orphan WAV
+        # must not displace a current script when assembling a limited export.
+        chapter_files = [audio_dir / f"{script.stem}.wav" for script in sorted((output_dir / "script").glob("*.jsonl"))]
+        if max_chapters > 0:
+            chapter_files = chapter_files[:max_chapters]
+    announcements = _announcement_plan(title, chapter_files, pronunciation)
+    if not pronunciation_cache_current(output_dir, digest, max_chapters, pronunciation=pronunciation):
+        raise ValueError("stale pronunciation audio; rerun the audio step before assembling M4B")
+    if pronunciation_bound:
+        if any(not chapter.is_file() for chapter in chapter_files):
+            raise ValueError("stale pronunciation audio; rerun the audio step before assembling M4B")
+        pronunciation_inputs = _m4b_pronunciation_inputs(digest, chapter_files, max_chapters, announcements)
+    pronunciation_current = _m4b_pronunciation_current(pronunciation_path, m4b_path, pronunciation_inputs)
     cover_path = find_cover_image(output_dir)
     if require_generated_cover:
         from src.audiobook_cover import COVER_NAME, cover_is_current
@@ -702,22 +805,15 @@ def assemble_m4b(
         if m4b_path.is_file() and manifest.is_file():
             prior = json.loads(manifest.read_text())
             if (
-                authored is None
+                authored is None and pronunciation_current
+                and isinstance(prior, dict)
                 and manifest_is_intact(prior)
                 and (prior.get("title"), prior.get("author"), prior.get("cover_sha256")) == (title, author, cover_sha256)
                 and prior.get("m4b_sha256") == sha256_file(m4b_path)
             ):
                 return m4b_path
-    elif m4b_path.exists() and authored is None:
+    elif pronunciation_current and m4b_path.exists() and authored is None:
         return m4b_path
-    chapter_files = sorted(
-        f
-        for f in audio_dir.glob("*.wav")
-        if not f.stem.endswith(".announce") and f.stem not in {"chime", "stinger"}
-        and (authored is None or (not f.name.startswith(".") and f.resolve() not in authored.values()))
-    )
-    if max_chapters > 0:
-        chapter_files = chapter_files[:max_chapters]
     if not chapter_files:
         raise ValueError("No chapter audio files found")
     if (authored is not None and cache_path.exists() and (audio_dir / "00-intro.wav").is_file()
@@ -728,7 +824,11 @@ def assemble_m4b(
     if music_assets or authored is not None:
         apply_intro_bed(output_dir)
         chime_path = generate_stinger(output_dir)
-    if authored is not None and m4b_path.is_file() and cache_path.is_file():
+    if pronunciation_inputs is not None:
+        # Assembly consumes the post-mix intro, not the raw chapter bytes.
+        pronunciation_inputs = _m4b_pronunciation_inputs(digest, chapter_files, max_chapters, announcements)
+        pronunciation_current = _m4b_pronunciation_current(pronunciation_path, m4b_path, pronunciation_inputs)
+    if pronunciation_current and authored is not None and m4b_path.is_file() and cache_path.is_file():
         try:
             cache = json.loads(cache_path.read_text())
             inputs = _authored_cache_inputs(output_dir, title, author, max_chapters, cover_path, require_generated_cover)
@@ -736,7 +836,11 @@ def assemble_m4b(
                 return m4b_path
         except (OSError, ValueError, TypeError):
             pass
-    generate_all_announcements(output_dir, title, chapter_files)
+    _synthesize_announcements(output_dir, announcements)
+    if pronunciation_inputs is not None:
+        # Bind the announcement bytes which were just generated (or omitted),
+        # not the stale cache state that triggered this rebuild.
+        pronunciation_inputs = _m4b_pronunciation_inputs(digest, chapter_files, max_chapters, announcements)
     chime_path = chime_path or marker_path(audio_dir) or (audio_dir / "chime.wav")
     with tempfile.TemporaryDirectory() as tmpdir:
         work_dir = Path(tmpdir)
@@ -754,6 +858,9 @@ def assemble_m4b(
             announce_path = audio_dir / f"{chapter_file.stem}.announce.wav"
             chapter_start = current_time
             announced = chime_path.exists() and announce_path.exists()
+            identity = announcements.get(announce_path)
+            if announced and identity is not None and _announce_needs_binding(identity, _announce_receipt(announce_path)):
+                announced = _announce_cache_valid(announce_path, identity)
             if announced:
                 interleaved.append(chime_path)
                 current_time += get_audio_duration(chime_path)
@@ -838,6 +945,10 @@ def assemble_m4b(
             result = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if result.returncode != 0:
                 raise RuntimeError(f"ffmpeg m4b creation failed: {result.stderr}")
+            if pronunciation_inputs is not None:
+                from src.audiobook_request import write_json
+
+                write_json(pronunciation_path, {})
             partial.replace(m4b_path)
         finally:
             partial.unlink(missing_ok=True)
@@ -859,4 +970,6 @@ def assemble_m4b(
 
         inputs = _authored_cache_inputs(output_dir, title, author, max_chapters, cover_path, require_generated_cover)
         write_json(cache_path, {"inputs": inputs, "m4b_sha256": _sha256(m4b_path)})
+    if pronunciation_inputs is not None:
+        write_json(pronunciation_path, {**pronunciation_inputs, "m4b_sha256": _sha256(m4b_path)})
     return m4b_path

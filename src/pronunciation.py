@@ -4,19 +4,18 @@ The lexicon is a per-production, human-editable ``pronunciation.json``:
 ``{name: respelling}``. It is drafted ONCE from the cast through the central
 LLM (``src.llm``), inherited through ``series.json`` parents (child entries
 override), and thereafter never regenerated — an approved entry is a pinned
-decision. Respellings are applied ONLY to the text handed to the TTS engine at
+decision. New drafts only include names that are not already inherited. Respellings are applied ONLY to the text handed to the TTS engine at
 the audio choke point (``src.audio_synth.plan_chapter``); canonical script
 JSONL and timeline display text always keep the author's spelling.
 
-Name matching is deterministic and total: NFKC + casefold + U+2019/'/U+02BC
-apostrophe folding (so ``T'gellan`` and ``T\u2019gellan`` share one entry),
-longest-match-first, whole Unicode word boundaries, possessive suffixes kept
-outside the replacement, and single-pass replacement (respellings are never
-re-matched). Colliding normalized keys fail closed rather than picking an
-arbitrary winner.
+Matching uses NFKC, canonical caseless folding, whitespace collapse, and apostrophe folding
+(so ``T'gellan`` and ``T\u2019gellan`` share one entry). The longest exact key
+wins: word edges cannot split words, while literal punctuation in a key
+supplies its own boundary. Possessive suffixes stay untouched unless the key includes the suffix. Replacements are never re-matched. Colliding normalized
+keys fail closed rather than picking an arbitrary winner.
 
 The content digest (``lexicon_digest``) is computed from the actual edited
-file bytes plus the matching/rendering algorithm version, so any human edit
+file bytes throughout the series chain plus the matching/rendering algorithm version, so any human edit
 changes every derived cache identity BEFORE any cache shortcut. A production
 with no lexicon digest to exactly "" and behaves byte-identically to a
 lexicon-free pipeline.
@@ -28,6 +27,8 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 from src.casting_llm import ask_cached
@@ -41,43 +42,37 @@ LEXICON_FORMAT = "pronunciation-lexicon-v1"
 # algorithm versions
 # These strings are part of the digest: changing the matching or rendering
 # semantics must invalidate cached audio even when the entries are unchanged.
-MATCH_VERSION = "pronounce-match-v1"
-RENDER_VERSION = "pronounce-render-v1"
+MATCH_VERSION = "pronounce-match-v3"
+RENDER_VERSION = "pronounce-render-v3"
 
 # ##################################################################
 # name normalization
 # Apostrophe variants share one identity; NFKC handles typographic drift.
-_APOSTROPHES = "\u2019\u02bc`"
-_POSSESSIVE = re.compile(r"^(.*?)(['\u2019\u02bc]s)$", re.IGNORECASE | re.DOTALL)
+_APOSTROPHES = str.maketrans(dict.fromkeys("\u2019\u02bc`", "'"))
 _MAX_PARENT_DEPTH = 32
 
 
-# ##################################################################
-# fold name
-# One canonical string per name: NFKC, apostrophe folding, whitespace collapse,
-# casefold. Matching and collision detection both key on this.
+def _fold_normalized(text: str) -> str:
+    # Canonical caseless matching decomposes both before and after casefold.
+    # In particular, a fold can introduce or turn combining marks into starters.
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", text.translate(_APOSTROPHES)).casefold())
+
+
 def fold_name(name: str) -> str:
-    folded = unicodedata.normalize("NFKC", name)
-    for mark in _APOSTROPHES:
-        folded = folded.replace(mark, "'")
-    return re.sub(r"\s+", " ", folded.strip()).casefold()
+    """The lookup identity: NFKC, apostrophe folding, casefold and collapsed whitespace."""
+    return " ".join(_fold_normalized(unicodedata.normalize("NFKC", name)).split())
 
 
-# ##################################################################
-# lexicon digest
-# sha256 of the actual file bytes plus the algorithm versions; "" when the
-# production has no lexicon so lexicon-free pipelines bind exactly as before.
-def lexicon_digest(project: Path) -> str:
-    path = Path(project) / LEXICON_FILE
-    if not path.is_file():
-        return ""
-    digest = hashlib.sha256()
-    digest.update(MATCH_VERSION.encode("utf-8"))
-    digest.update(b"\0")
-    digest.update(RENDER_VERSION.encode("utf-8"))
-    digest.update(b"\0")
-    digest.update(path.read_bytes())
-    return digest.hexdigest()
+def _unique_names(names: Iterable[str], where: Path | str) -> None:
+    seen: dict[str, str] = {}
+    for name in names:
+        key = fold_name(name)
+        if key in seen:
+            raise OperationalError(
+                "pronunciation_lexicon_collision",
+                f"{where}: {name!r} and {seen[key]!r} normalize to the same name; merge them",
+            )
+        seen[key] = name
 
 
 # ##################################################################
@@ -89,9 +84,31 @@ def _write_atomic(path: Path, document: dict) -> None:
     partial.replace(path)
 
 
-def _read_document(path: Path) -> dict:
+def _unique_json_object(pairs: list[tuple[str, object]], path: Path, error_code: str) -> dict[str, object]:
+    document: dict[str, object] = {}
+    for key, value in pairs:
+        if key in document:
+            raise OperationalError(error_code, f"{path}: duplicate JSON key {key!r}")
+        document[key] = value
+    return document
+
+
+@dataclass(frozen=True)
+class _Lexicon:
+    entries: dict[str, str]
+    verified_same_spoken: dict
+    raw: bytes
+
+
+def _read_lexicon(path: Path) -> _Lexicon | None:
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        document = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=lambda pairs: _unique_json_object(pairs, path, "pronunciation_lexicon_collision"),
+        )
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError) as error:
         raise OperationalError(
             "pronunciation_lexicon_unreadable", f"pronunciation lexicon is unreadable: {path}"
@@ -107,7 +124,11 @@ def _read_document(path: Path) -> dict:
         raise OperationalError(
             "pronunciation_lexicon_entries", f"{path} entries must be a string-to-string object"
         )
-    return document
+    variants = document.get("verified_same_spoken", {})
+    if not isinstance(variants, dict):
+        raise _variant_error(path, "verified_same_spoken must be an object")
+    _unique_names(variants, path)
+    return _Lexicon(_validated_entries(entries, path), variants, raw)
 
 
 # ##################################################################
@@ -115,28 +136,19 @@ def _read_document(path: Path) -> dict:
 # Structural + collision validation of one entry map. Colliding normalized
 # keys (T'gellan vs T\u2019gellan) fail closed: the human resolves them.
 def _validated_entries(entries: dict[str, str], where: Path) -> dict[str, str]:
-    seen: dict[str, str] = {}
     for name, respelling in entries.items():
-        if not name.strip() or not respelling.strip():
+        if not fold_name(name) or not respelling.strip():
             raise OperationalError(
                 "pronunciation_lexicon_entry_empty", f"{where}: empty name or respelling for {name!r}"
             )
-        key = fold_name(name)
-        if key in seen:
-            raise OperationalError(
-                "pronunciation_lexicon_collision",
-                f"{where}: {name!r} and {seen[key]!r} normalize to the same name; merge them",
-            )
-        seen[key] = name
+    _unique_names(entries, where)
     return dict(entries)
 
 
 def load_entries(project: Path) -> dict[str, str]:
     """This production's own lexicon entries (no inheritance); {} when absent."""
-    path = Path(project) / LEXICON_FILE
-    if not path.is_file():
-        return {}
-    return _validated_entries(_read_document(path).get("entries", {}), path)
+    source = _read_lexicon(Path(project) / LEXICON_FILE)
+    return source.entries if source else {}
 
 
 # ##################################################################
@@ -151,6 +163,7 @@ def _parent_chain(project: Path) -> list[Path]:
         parent = series_parent(current)
         if parent is None:
             return chain
+        parent = parent.resolve()
         if parent in seen or len(chain) >= _MAX_PARENT_DEPTH:
             raise OperationalError(
                 "pronunciation_series_cycle", f"series parent chain loops or exceeds {_MAX_PARENT_DEPTH}: {parent}"
@@ -161,112 +174,241 @@ def _parent_chain(project: Path) -> list[Path]:
 
 
 # ##################################################################
-# effective lexicon
-# Inherited entries first (nearest parent wins), then this production's own
-# entries override them. One effective spelling per name within the production.
-def effective_lexicon(project: Path) -> dict[str, str]:
+# effective lexicon and cache identity from the same validated file bytes
+@dataclass(frozen=True)
+class Pronunciation:
+    digest: str
+    entries: dict[str, str]
+    pattern: re.Pattern | None
+
+    def replacements(self, text: str) -> Iterator[tuple[int, int, str]]:
+        """Yield nonoverlapping replacements as original-text offsets and respellings."""
+        return _replacements(text, self.entries, self.pattern)
+
+    def render(self, text: str) -> str:
+        out: list[str] = []
+        cursor = 0
+        for start, end, respelling in self.replacements(text):
+            out.extend((text[cursor:start], respelling))
+            cursor = end
+        out.append(text[cursor:])
+        return "".join(out)
+
+
+def resolve_pronunciation(project: Path) -> Pronunciation:
+    project = Path(project)
+    directories = [project, *_parent_chain(project)]
+    sources = [_read_lexicon(directory / LEXICON_FILE) for directory in directories]
+    if not any(sources):
+        return Pronunciation("", {}, None)
+    cast = [_cast_owners(directory, required=False) for directory in directories]
     merged: dict[str, str] = {}
-    for parent in _parent_chain(project):
-        for name, respelling in load_entries(parent).items():
-            merged.setdefault(fold_name(name), respelling)
-    for name, respelling in load_entries(project).items():
-        merged[fold_name(name)] = respelling
-    return merged
+    for source in reversed(sources):
+        if source is not None:
+            merged.update((fold_name(name), respelling) for name, respelling in source.entries.items())
+    for spelling, respelling in _verified_variants(directories, sources, cast).items():
+        merged.setdefault(spelling, respelling)
+    digest = hashlib.sha256(f"{MATCH_VERSION}\0{RENDER_VERSION}\0".encode())
+    if not any(sources[1:]):
+        # Keep the standalone digest layout (version prefix plus raw bytes).
+        digest.update(sources[0].raw)
+    else:
+        digest.update(b"series-lexicon-v1\0")
+        for source in sources:
+            raw = source.raw if source is not None else b""
+            digest.update(len(raw).to_bytes(8, "big"))
+            digest.update(raw)
+    return Pronunciation(digest.hexdigest(), merged, _pattern_for(merged))
 
 
-# ##################################################################
-# matcher compilation
-# Longest-match-first alternation over name words; boundaries are the Python
-# \b word rules (apostrophes/hyphens are non-word, exactly the behavior the
-# findings specify: Pern never matches inside Pernese).
-def _pattern_for(names: list[str]) -> re.Pattern | None:
-    folded = sorted({fold_name(name) for name in names if name.strip() and fold_name(name)}, key=len, reverse=True)
-    if not folded:
+def lexicon_digest(project: Path) -> str:
+    return resolve_pronunciation(project).digest
+
+
+def effective_lexicon(project: Path) -> dict[str, str]:
+    return resolve_pronunciation(project).entries
+
+
+# Find exact folded keys, longest first; boundary checks also need source offsets.
+def _pattern_for(keys: Iterable[str]) -> re.Pattern | None:
+    ordered = sorted(set(keys) - {""}, key=lambda key: (-len(key), key))
+    if not ordered:
         return None
-    alternation = "|".join(re.escape(name) for name in folded)
-    return re.compile(rf"\b(?:{alternation})\b", re.IGNORECASE)
+    alternation = "|".join(re.escape(key) for key in ordered)
+    return re.compile(alternation)
 
 
 def compile_matcher(names: list[str]) -> re.Pattern | None:
-    return _pattern_for(names)
+    """Compile the candidate pattern; rendering verifies word and source boundaries."""
+    return _pattern_for(fold_name(name) for name in names)
 
 
-# ##################################################################
-# pronounce text
-# Render one text with the production's effective lexicon. Matching runs on a
-# length-preserving folded copy (NFKC + apostrophe fold + casefold); the
-# rebuilt string is assembled from the ORIGINAL text, so only matched names
-# are replaced — every other byte, including curly apostrophes in
-# possessives, survives exactly. Single pass: replacements are never
-# re-matched. Fixed approved replacement casing regardless of source casing.
 def pronounce_text(text: str, project: Path) -> str:
-    entries = effective_lexicon(project)
-    if not entries:
-        return text
-    pattern = compile_matcher(list(entries))
+    return resolve_pronunciation(project).render(text)
+
+
+def _replacements(
+    text: str, entries: dict[str, str], pattern: re.Pattern | None,
+) -> Iterator[tuple[int, int, str]]:
     if pattern is None:
-        return text
-    folded = _fold_for_matching(text)
-    if len(folded) != len(text):
-        # pathological NFKC length change: fall back to matching the raw text
-        # rather than risk misaligned replacement spans.
-        folded = text
-
-    def replace(match: re.Match) -> str:
-        matched_folded = match.group(0)
-        suffix = ""
-        base = matched_folded
-        possessive = _POSSESSIVE.match(matched_folded)
-        if possessive and possessive.group(1):
-            # "T'gellan's" -> replace "T'gellan", keep the possessive suffix;
-            # a bare "'s" (name = s) never strips.
-            base = possessive.group(1)
-            suffix = matched_folded[len(base) :]
-        respelling = entries.get(base)
-        if respelling is None:
-            return match.group(0)
-        return respelling + suffix
-
-    out: list[str] = []
-    cursor = 0
-    for match in pattern.finditer(folded):
-        out.append(text[cursor : match.start()])
-        out.append(replace(match))
-        cursor = match.end()
-    out.append(text[cursor:])
-    return "".join(out)
+        return
+    folded, boundaries = _fold_for_matching(text)
+    word = _word_membership(folded)
+    pos = 0
+    while match := pattern.search(folded, pos):
+        start, end = match.span()
+        pos = start + 1
+        if start not in boundaries or (start and word[start - 1] and word[start]):
+            continue
+        # Try shorter exact keys if the longest hit ends inside an original
+        # character (e.g. '…' -> '...') or has no right-hand word boundary.
+        while end > start:
+            if (
+                end in boundaries
+                and (end == len(folded) or not (word[end - 1] and word[end]))
+                and folded[start:end] in entries
+            ):
+                break
+            end -= 1
+        else:
+            continue
+        yield boundaries[start], boundaries[end], entries[folded[start:end]]
+        pos = end
 
 
-# ##################################################################
-# fold for matching
-# A length-preserving folded copy of the text for span-accurate matching:
-# apostrophe variants fold to "'", casefolds to lowercase. When a rare NFKC
-# mapping changes string length the caller falls back to the raw text.
-def _fold_for_matching(text: str) -> str:
-    folded = text
-    for mark in _APOSTROPHES:
-        folded = folded.replace(mark, "'")
-    return folded.casefold()
+def _is_mark(char: str) -> bool:
+    return unicodedata.category(char).startswith("M")
+
+
+def _word_membership(text: str) -> list[bool]:
+    # Marks inherit their base's word status: i + dot is a word, but the
+    # space + macron produced by NFKC of a standalone macron isn't.
+    membership: list[bool] = []
+    word = False
+    for char in text:
+        if not _is_mark(char):
+            word = char.isalnum() or char == "_"
+        membership.append(word)
+    return membership
+
+
+def _normalized_units(text: str) -> Iterator[tuple[int, str]]:
+    """Yield original end offsets and units that can be NFKC-normalized independently."""
+    start = 0
+    normalize = unicodedata.normalize
+    for end in range(1, len(text)):
+        right = normalize("NFKC", text[end])
+        # Marks can reorder or compose with the preceding starter. Some
+        # starters also compose across the split, notably Hangul jamo.
+        if not right or _is_mark(right[0]):
+            continue
+        left = normalize("NFKC", text[start:end])
+        if normalize("NFKC", left + right) == left + right:
+            yield end, left
+            start = end
+    if text:
+        yield len(text), normalize("NFKC", text[start:])
+
+
+def _fold_for_matching(text: str) -> tuple[str, dict[int, int]]:
+    """Map only complete folded units back to source boundaries, never their interiors."""
+    folded: list[str] = []
+    boundaries = {0: 0}
+    for end, unit in _normalized_units(text):
+        for char in _fold_normalized(unit):
+            if char.isspace():
+                if folded and folded[-1] == " ":
+                    # This collapsed space straddles the preceding boundary.
+                    boundaries.pop(len(folded), None)
+                    continue
+                char = " "
+            folded.append(char)
+        boundaries[len(folded)] = end
+    return "".join(folded), boundaries
 
 
 # ##################################################################
 # cast names
-# Every display name in characters.json except the narrator; deterministic
-# order so prompts and recordings are stable.
-def cast_names(project: Path) -> list[str]:
+# Only display names are eligible. Routing aliases never authorize a respelling.
+def _cast_owners(project: Path, *, required: bool = True) -> dict[str, str]:
     path = Path(project) / "characters.json"
-    if not path.is_file():
-        raise OperationalError("pronunciation_cast_missing", f"no characters.json in {project}")
     try:
-        characters = json.loads(path.read_text(encoding="utf-8"))
+        characters = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=lambda pairs: _unique_json_object(pairs, path, "pronunciation_cast_collision"),
+        )
+    except FileNotFoundError as error:
+        if not required:
+            return {}
+        raise OperationalError("pronunciation_cast_missing", f"no characters.json in {project}") from error
     except (OSError, ValueError) as error:
         raise OperationalError("pronunciation_cast_unreadable", f"characters.json unreadable in {project}") from error
-    names = {
-        info["name"].strip()
-        for char_id, info in characters.items()
-        if isinstance(info, dict) and isinstance(info.get("name"), str) and info["name"].strip() and char_id != "narrator"
-    }
-    return sorted(names)
+    if not isinstance(characters, dict):
+        raise OperationalError("pronunciation_cast_unreadable", f"characters.json must be an object in {project}")
+    names: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    for char_id, info in characters.items():
+        if char_id == "narrator" or not isinstance(info, dict) or not isinstance(info.get("name"), str):
+            continue
+        name = info["name"].strip()
+        key = fold_name(name)
+        if not key:
+            continue
+        if key in owners:
+            raise OperationalError(
+                "pronunciation_cast_collision",
+                f"{path}: cast IDs {owners[key]!r} and {char_id!r} own names that normalize to the same name {key!r}",
+            )
+        owners[key], names[char_id] = char_id, name
+    return names
+
+
+def cast_names(project: Path) -> list[str]:
+    return sorted(_cast_owners(project).values())
+
+
+def _variant_error(path: Path, message: str) -> OperationalError:
+    return OperationalError("pronunciation_verified_variant", f"{path}: {message}")
+
+
+def _verified_variants(
+    directories: list[Path], sources: list[_Lexicon | None], cast: list[dict[str, str]],
+) -> dict[str, str]:
+    """Verify explicitly authored same-spoken declarations against both cast owners."""
+    source = sources[0]
+    if source is None or not source.verified_same_spoken:
+        return {}
+    # A declaration verifies the owner only in the declaring production. A
+    # descendant must supply its own declaration rather than inherit identity.
+    result: dict[str, str] = {}
+    locations = {directory.resolve(): index for index, directory in enumerate(directories)}
+    path = directories[0] / LEXICON_FILE
+    for spelling, record in source.verified_same_spoken.items():
+        if (
+            not isinstance(record, dict)
+            or record.keys() != {"owner", "ancestor_project", "ancestor_owner", "canonical"}
+            or not all(isinstance(value, str) and value.strip() for value in record.values())
+        ):
+            raise _variant_error(path, f"invalid verified same-spoken record for {spelling!r}")
+        try:
+            target = (directories[0] / record["ancestor_project"]).resolve()
+        except (ValueError, OSError, RuntimeError) as error:
+            raise _variant_error(path, f"invalid ancestor project for {spelling!r}") from error
+        ancestor = locations.get(target)
+        if ancestor is None or ancestor == 0:
+            raise _variant_error(path, f"{spelling!r} must refer to a project in this production's parent chain")
+        key, canonical = fold_name(spelling), fold_name(record["canonical"])
+        anchor = sources[ancestor]
+        approved = {} if anchor is None else {fold_name(name): spoken for name, spoken in anchor.entries.items()}
+        if (
+            not key or not canonical or key == canonical
+            or fold_name(cast[0].get(record["owner"], "")) != key
+            or fold_name(cast[ancestor].get(record["ancestor_owner"], "")) != canonical
+            or canonical not in approved
+        ):
+            raise _variant_error(path, f"{spelling!r} must bind both cast display names and an explicit ancestor entry")
+        result[key] = approved[canonical]
+    return result
 
 
 # ##################################################################
@@ -301,6 +443,12 @@ LEXICON_SCHEMA = {
 # parse respellings
 # Tolerant JSON extraction + strict shape validation; the LLM draft is data,
 # the deterministic validation decides what is accepted.
+def _proposal_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    # Check before dict construction can discard literal duplicate JSON keys.
+    _unique_names((name for name, _ in pairs), "pronunciation proposal")
+    return dict(pairs)
+
+
 def parse_respellings(raw: str) -> dict[str, str]:
     text = raw.strip()
     fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
@@ -310,7 +458,7 @@ def parse_respellings(raw: str) -> dict[str, str]:
     if start < 0 or end <= start:
         raise ValueError(f"respelling response is not JSON: {bounded_preview(raw)}")
     try:
-        data = json.loads(text[start : end + 1])
+        data = json.loads(text[start : end + 1], object_pairs_hook=_proposal_object)
     except ValueError as error:
         raise ValueError(f"respelling response is not JSON: {bounded_preview(raw)}") from error
     respellings = data.get("respellings")
@@ -334,12 +482,20 @@ def bounded_preview(raw: str) -> str:
 # returned untouched (no LLM call); a missing one is drafted once from the
 # cast and written atomically. Inheritance is resolved at application time, so
 # series parents flow through without re-guessing.
+def _draft_names(project: Path) -> list[str]:
+    names = cast_names(project)
+    inherited = effective_lexicon(project)
+    return [name for name in names if fold_name(name) not in inherited]
+
+
 def ensure_lexicon(project: Path, cache_root: Path | str | None = None) -> dict[str, str]:
     project = Path(project)
     path = project / LEXICON_FILE
-    if path.is_file():
-        return load_entries(project)
-    names = cast_names(project)
+    existing = _read_lexicon(path)
+    if existing is not None:
+        resolve_pronunciation(project)
+        return existing.entries
+    names = _draft_names(project)
     if not names:
         return {}
     prompt = build_prompt(names)

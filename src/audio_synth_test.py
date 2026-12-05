@@ -133,7 +133,7 @@ def test_synthesize_chapter_unknown_speaker() -> None:
 # test line cache binding across interruption
 # a real synthesized line wav + sidecar written at the write boundary (the
 # engine path) survives plan_chapter re-planning as a cache hit, while a wav
-# with no sidecar is deleted as untrusted
+# with no sidecar is scheduled for replacement as untrusted
 def test_plan_chapter_cache_hit_after_write_boundary_binding() -> None:
     import json as _json
 
@@ -165,12 +165,13 @@ def test_plan_chapter_cache_hit_after_write_boundary_binding() -> None:
         _, _, jobs2, _ = plan_chapter(script_path, audio_dir, project / "voices", {"narrator"})
         assert jobs2 == []  # completed line is a valid cache hit, not re-synthesized
 
-        # now an untrusted wav (no sidecar): plan_chapter deletes it, re-plans the job
+        # An unbound WAV must be replanned without deleting its bytes.
+        unbound_wav = line_paths[0].read_bytes()
         sidecar = line_paths[0].with_suffix(".json")
         sidecar.unlink()
         _, _, jobs3, _ = plan_chapter(script_path, audio_dir, project / "voices", {"narrator"})
-        assert len(jobs3) == 1
-        assert not line_paths[0].exists()
+        assert len(jobs3) == 1 and jobs3[0]["output_path"] == line_paths[0]
+        assert line_paths[0].read_bytes() == unbound_wav
 
 
 # ##################################################################

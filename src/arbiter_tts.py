@@ -187,11 +187,13 @@ def tts_clone_many(
 
     from arbiter_client import stage_file
 
-    spark_path = stage_file(ref_audio_path, keep_for_seconds=6 * 86400)
+    from src.audio_synth import line_job_cached
 
-    todo = [j for j in jobs if not (j["output_path"].exists() and j["output_path"].stat().st_size >= 100)]
+    todo = [j for j in jobs if not line_job_cached(j)]
     if not todo:
         return [j["output_path"] for j in jobs]
+
+    spark_path = stage_file(ref_audio_path, keep_for_seconds=6 * 86400)
 
     def _do_one(j: dict) -> None:
         client = _client(120)
@@ -259,7 +261,9 @@ def tts_kokoro_many(jobs: list[dict]) -> list[Path]:
     import wave
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    todo = [j for j in jobs if not (j["output_path"].exists() and j["output_path"].stat().st_size >= 100)]
+    from src.audio_synth import line_job_cached
+
+    todo = [j for j in jobs if not line_job_cached(j)]
     if not todo:
         return [j["output_path"] for j in jobs]
 
@@ -388,9 +392,10 @@ def tts_breeze_many(jobs: list[dict], output_dir: Path) -> list[Path]:
 
     from arbiter_client import stage_file
 
+    from src.audio_synth import line_job_cached
     from src.breeze_voices import load_breeze_manifest
 
-    todo = [j for j in jobs if not (j["output_path"].exists() and j["output_path"].stat().st_size >= 100)]
+    todo = [j for j in jobs if not line_job_cached(j)]
     if not todo:
         return [j["output_path"] for j in jobs]
 

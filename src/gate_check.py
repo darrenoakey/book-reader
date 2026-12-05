@@ -66,6 +66,7 @@ MOVIE_PATHS = {
     "src/audio_synth_test.py",
     "src/pronunciation.py",
     "src/pronunciation_test.py",
+    "src/pronunciation_audio_test.py",
     "src/breeze_voices.py",
     "src/character_analysis.py",
     "src/character_analysis_test.py",
@@ -170,6 +171,7 @@ RECOVERY_TESTS = (
     # for unreadable/invalid lexicons and parent cycles, so a recovery change
     # must re-run its suite too.
     "src/pronunciation_test.py",
+    "src/pronunciation_audio_test.py",
     "src/tts_engine_test.py",
     "src/m4b_music_test.py",
     # arbiter_tts writes job wavs through audio_synth.write_line_wav, so it and every
@@ -230,8 +232,9 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/kokoro_f0_table.py": ("src/kokoro_f0_table_test.py", "src/kokoro_voices_test.py"),
     # pronunciation lexicon: its own pure-function tests, plus the audio choke
     # point that applies respellings and binds them into the line cache.
-    "src/pronunciation.py": ("src/pronunciation_test.py", "src/audio_synth_test.py"),
+    "src/pronunciation.py": ("src/pronunciation_test.py", "src/pronunciation_audio_test.py", "src/audio_synth_test.py"),
     "src/pronunciation_test.py": ("src/pronunciation_test.py",),
+    "src/pronunciation_audio_test.py": ("src/pronunciation_audio_test.py",),
     "src/kokoro_f0_table_test.py": ("src/kokoro_f0_table_test.py",),
     "src/cast_plan.py": ("src/cast_plan_test.py", "src/cast_plan_module_test.py", "src/cast_plan_age_test.py"),
     "src/cast_plan_age_test.py": ("src/cast_plan_age_test.py",),
@@ -332,7 +335,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/movie_images_test.py": ("src/movie_images_test.py",),
     "src/arbiter_tts.py": ("src/arbiter_tts_test.py", "src/movie_images_test.py"),
     "src/arbiter_tts_test.py": ("src/arbiter_tts_test.py",),
-    "src/audio_synth.py": ("src/audio_synth_test.py", "src/audio_synth_song_test.py", "src/data_recovery_test.py", "src/pronunciation_test.py"),
+    "src/audio_synth.py": ("src/audio_synth_test.py", "src/audio_synth_song_test.py", "src/data_recovery_test.py", "src/pronunciation_test.py", "src/pronunciation_audio_test.py"),
     "src/audiobook_cover.py": ("src/audiobook_cover_test.py",),
     "src/audiobook_cover_test.py": ("src/audiobook_cover_test.py",),
     "src/audiobook_library.py": ("src/audiobook_library_test.py", "src/audiobook_request_test.py"),
@@ -376,7 +379,7 @@ IMPACT: dict[str, tuple[str, ...]] = {
     "src/series_voices_test.py": ("src/series_voices_test.py",),
     "src/epub_extract.py": ("src/epub_extract_test.py", "src/audiobook_cover_test.py", "src/movie_resolution_test.py"),
     "src/epub_extract_test.py": ("src/epub_extract_test.py",),
-    "src/m4b_assemble.py": ("src/m4b_assemble_test.py", "src/audiobook_verify_test.py", "src/m4b_music_test.py"),
+    "src/m4b_assemble.py": ("src/m4b_assemble_test.py", "src/audiobook_verify_test.py", "src/m4b_music_test.py", "src/pronunciation_audio_test.py"),
     # the durable narrator voice policy: describes the narrator for the voices
     # step, constrains the cast-plan narrator row, and is consulted per request
     "src/narrator_voice.py": (

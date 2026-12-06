@@ -418,7 +418,9 @@ def test_cast_plan_timeout_default() -> None:
 
 
 def test_cast_plan_forwards_timeout_to_main_request() -> None:
-    tree = ast.parse(textwrap.dedent(inspect.getsource(build_cast_plan)))
+    from src.cast_plan import _build_cast_plan
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(_build_cast_plan)))
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
              and isinstance(node.func, ast.Name) and node.func.id == "ask"]
     assert len(calls) == 1

@@ -565,6 +565,15 @@ Return ONLY valid JSON:
 async def analyze_characters(
     output_dir: Path, title: str, author: str, cache_root: Path | str | None = None
 ) -> Path:
+    from src.casting_llm import cast_router_scope, project_cast_router
+
+    with cast_router_scope(project_cast_router(output_dir)):
+        return await _analyze_characters(output_dir, title, author, cache_root)
+
+
+async def _analyze_characters(
+    output_dir: Path, title: str, author: str, cache_root: Path | str | None = None
+) -> Path:
     chapters_dir = output_dir / "chapters"
     characters_path = output_dir / "characters.json"
     if characters_path.exists():

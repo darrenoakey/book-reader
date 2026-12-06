@@ -1028,6 +1028,19 @@ async def build_cast_plan(
     Fail-closed: a plan whose regenerated form still fails deterministic
     validation raises rather than persisting an inconsistent cast.
     """
+    from src.casting_llm import cast_router_scope, project_cast_router
+
+    with cast_router_scope(project_cast_router(project)):
+        return await _build_cast_plan(project, characters, story_context, cache_root, request_timeout)
+
+
+async def _build_cast_plan(
+    project: Path,
+    characters: dict | None = None,
+    story_context: str = "",
+    cache_root: Path | str | None = None,
+    request_timeout: float = 300.0,
+) -> dict:
     characters_path = project / "characters.json"
     if characters is None:
         characters = json.loads(characters_path.read_text(encoding="utf-8"))

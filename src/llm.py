@@ -452,9 +452,16 @@ async def ask_async(
     max_tokens: int = 4096,
     response_schema: dict | None = None,
 ) -> str:
+    from src.casting_llm import _ACTIVE_CAST_ROUTER
+
+    router = _ACTIVE_CAST_ROUTER.get() or ROUTER_CONFIG
     async with _semaphore():
         return await asyncio.get_running_loop().run_in_executor(
-            None, lambda: ask_sync(prompt, system, temperature, max_tokens, response_schema=response_schema)
+            None,
+            lambda: ask_sync(
+                prompt, system, temperature, max_tokens,
+                response_schema=response_schema, config=router,
+            ),
         )
 
 

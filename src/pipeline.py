@@ -200,20 +200,27 @@ def run_audiobook_pipeline(
     prepare_only: bool = False,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
-    lock = acquire_lock(output_dir)
-    try:
-        return _run_pipeline_locked(
-            source,
-            output_dir,
-            DEFAULT_RESOLUTION,
-            imported=imported_audiobook_manifest(output_dir),
-            audiobook_only=True,
-            display_author=display_author,
-            series_required_characters=series_required_characters,
-            prepare_only=prepare_only,
-        )
-    finally:
-        release_lock(lock)
+    from src.casting_llm import cast_router_scope, project_cast_router
+
+    # A per-project cast_route.txt pins casting (and the extract/voices LLM steps)
+    # to an approved scoped route for this one production; absent, the global
+    # [llm] router is unchanged. This is what keeps Dragonflight casting moving
+    # on native Ollama while the shared 35b shim is down.
+    with cast_router_scope(project_cast_router(output_dir)):
+        lock = acquire_lock(output_dir)
+        try:
+            return _run_pipeline_locked(
+                source,
+                output_dir,
+                DEFAULT_RESOLUTION,
+                imported=imported_audiobook_manifest(output_dir),
+                audiobook_only=True,
+                display_author=display_author,
+                series_required_characters=series_required_characters,
+                prepare_only=prepare_only,
+            )
+        finally:
+            release_lock(lock)
 
 
 # ##################################################################

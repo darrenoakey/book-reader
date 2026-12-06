@@ -218,7 +218,11 @@ def test_design_instructions_fall_back_to_calm_low_register_for_adult_males() ->
         VERBATIM_DESIGN_ATTEMPTS,
         design_instructions,
     )
-    from src.voice_acoustic import loud_delivery_terms, strip_loud_delivery, strip_low_delivery
+    from src.voice_acoustic import (
+        loud_delivery_terms,
+        strip_loud_delivery,
+        strip_low_delivery,
+    )
 
     calm = strip_loud_delivery(LOUD_DESCRIPTION)
     assert not loud_delivery_terms(calm)

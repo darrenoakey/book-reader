@@ -137,8 +137,18 @@ def synthesize_jobs(jobs: list[dict], output_dir: Path) -> None:
     engine = engine_name(output_dir)
     require_materialized_voices(output_dir, engine, {job["speaker"] for job in jobs})
     if engine == "breeze":
-        from src.arbiter_tts import tts_breeze_many
+        from src.arbiter_tts import tts_breeze_many, tts_kokoro_many
+        from src.kokoro_voices import narrator_stock_voice
 
+        pinned = narrator_stock_voice(output_dir)
+        if pinned is not None:
+            narrator_jobs = [{**j, "voice": pinned, "speed": 1.0} for j in jobs if j["speaker"] == "narrator"]
+            char_jobs = [j for j in jobs if j["speaker"] != "narrator"]
+            if narrator_jobs:
+                tts_kokoro_many(narrator_jobs)
+            if char_jobs:
+                tts_breeze_many(char_jobs, output_dir)
+            return
         tts_breeze_many(jobs, output_dir)
         return
     if engine == "kokoro":

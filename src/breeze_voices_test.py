@@ -24,6 +24,19 @@ def _write_wav(path: Path) -> None:
         w.writeframes(b"\x00\x00" * 3200)
 
 
+def _write_voiced_wav(path: Path, hz: float = 210.0, seconds: float = 1.0, rate: int = 24000) -> None:
+    import math
+    import struct
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    samples = [int(14000 * math.sin(2.0 * math.pi * hz * i / rate)) for i in range(int(rate * seconds))]
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+
+
 # ##################################################################
 # test reference text
 # the shared reference line is two sentences, short enough to clone well
@@ -159,8 +172,94 @@ def test_prepare_only_skips_non_active_missing_voice() -> None:
             encoding="utf-8",
         )
         manifest = {"ann": {"ref_wav": "voices/ann.wav", "ref_text": REFERENCE_TEXT, "description": "bright"}}
-        _write_wav(out / "voices" / "ann.wav")
+        _write_voiced_wav(out / "voices" / "ann.wav", hz=210.0)
         (out / "breeze_voices.json").write_text(json.dumps(manifest), encoding="utf-8")
         path = prepare_breeze_voices(out, only={"ann"})
         assert json.loads(path.read_text(encoding="utf-8")) == manifest
         assert not (out / "voices" / "bob.wav").exists()
+
+
+# ##################################################################
+# test breeze with pinned kokoro narrator
+# a Breeze production with narrator_stock_voice.txt pins the narrator to that
+# Kokoro voice without designing a narrator WAV, while characters still keep
+# Breeze reference WAVs and audio binding hashes the pinned Kokoro narrator.
+def test_breeze_pinned_kokoro_narrator_and_audio_binding(tmp_path: Path) -> None:
+    import hashlib
+
+    from src.cast_plan import SIDECAR_VOICES, plan_fingerprint, write_plan_sidecar
+    from src.voice_assets import require_audio_binding, require_materialized_voices
+
+    out = tmp_path / "proj"
+    out.mkdir()
+    (out / "narrator_stock_voice.txt").write_text("af_kore\n", encoding="utf-8")
+    characters = {
+        "narrator": {"name": "Narrator"},
+        "ann": {"name": "Ann"},
+    }
+    (out / "characters.json").write_text(json.dumps(characters), encoding="utf-8")
+    plan = {
+        "fingerprint": plan_fingerprint(characters, {}, "", {}, {}),
+        "story_context": "",
+        "characters": {
+            "narrator": {
+                "gender": "unknown", "age_band": "unknown", "approx_age": None,
+                "accent": "unknown", "vocal_size": "rich", "distinct_from": [],
+                "accent_source": "individual", "evidence": [],
+            },
+            "ann": {
+                "gender": "female", "age_band": "adult", "approx_age": "30s",
+                "accent": "American English", "vocal_size": "medium", "distinct_from": [],
+                "accent_source": "individual", "evidence": [],
+            },
+        },
+        "cohorts": [],
+    }
+    (out / "cast_plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    voices = {
+        "narrator": {"description": "A deep, grounded audiobook narrator with steady, understated neutral prosody."},
+        "ann": {"description": "An adult female American English voice with a clear, steady tone."},
+    }
+    (out / "voices.json").write_text(json.dumps(voices), encoding="utf-8")
+    write_plan_sidecar(out, plan["fingerprint"], SIDECAR_VOICES)
+
+    _write_voiced_wav(out / "voices" / "ann.wav", hz=210.0)
+    ann_sha = hashlib.sha256((out / "voices" / "ann.wav").read_bytes()).hexdigest()
+    (out / "breeze_voices.json").write_text(
+        json.dumps({
+            "ann": {
+                "ref_wav": "voices/ann.wav",
+                "ref_text": REFERENCE_TEXT,
+                "description": voices["ann"]["description"],
+                "sha256": ann_sha,
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    path = prepare_breeze_voices(out)
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert manifest["narrator"] == {
+        "kokoro_voice": "af_kore",
+        "speed": 1.0,
+        "description": voices["narrator"]["description"],
+    }
+    assert not (out / "voices" / "narrator.wav").exists()
+
+    loaded = load_breeze_manifest(out)
+    assert loaded["narrator"]["kokoro_voice"] == "af_kore"
+    assert Path(loaded["ann"]["ref_wav"]).is_file()
+
+    require_materialized_voices(out, "breeze")
+    audio_dir = out / "audio"
+    require_audio_binding(out, audio_dir, "breeze")
+    fp = json.loads((audio_dir / "voices_fingerprint.json").read_text(encoding="utf-8"))
+    expected_narrator_fp = hashlib.sha256(
+        json.dumps({"engine": "kokoro", "speed": 1.0, "voice": "af_kore"}, sort_keys=True).encode()
+    ).hexdigest()
+    assert fp["narrator"] == expected_narrator_fp
+
+    # Changing the pin fails closed instead of silently reusing a different voice
+    (out / "narrator_stock_voice.txt").write_text("bf_emma\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mismatched Kokoro narrator pin"):
+        require_materialized_voices(out, "breeze")

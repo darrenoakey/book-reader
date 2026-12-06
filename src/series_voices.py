@@ -296,7 +296,7 @@ def copy_parent_reference(project: Path, char_id: str, description: str) -> dict
     if parent is None:
         return None
     entry = _load(parent / "breeze_voices.json").get(char_id)
-    if not entry or entry.get("description") != description:
+    if not entry or "ref_wav" not in entry or entry.get("description") != description:
         return None
     source = parent / entry["ref_wav"]
     if not source.is_file() or source.stat().st_size < 100:

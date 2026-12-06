@@ -224,3 +224,24 @@ def test_project_engine_override(tmp_path: Path) -> None:
     (out / tts_engine.PROJECT_ENGINE_FILE).write_text("nonsense\n", encoding="utf-8")
     with pytest.raises(ValueError, match="unsupported TTS engine"):
         tts_engine.engine_name(out)
+
+
+# ##################################################################
+# breeze with pinned kokoro narrator routes narrator and character jobs cleanly
+def test_breeze_pinned_kokoro_narrator_cached_jobs(tmp_path: Path) -> None:
+    out = tmp_path / "proj"
+    out.mkdir()
+    (out / tts_engine.PROJECT_ENGINE_FILE).write_text("breeze\n", encoding="utf-8")
+    (out / "narrator_stock_voice.txt").write_text("af_kore\n", encoding="utf-8")
+    n_wav = out / "n.wav"
+    c_wav = out / "c.wav"
+    _write_wav(n_wav)
+    _write_wav(c_wav)
+    n_before, c_before = n_wav.read_bytes(), c_wav.read_bytes()
+    jobs = [
+        {"speaker": "narrator", "text": "The dragon rose.", "output_path": n_wav},
+        {"speaker": "ann", "text": "Look up!", "output_path": c_wav},
+    ]
+    tts_engine.synthesize_jobs(jobs, out)
+    assert n_wav.read_bytes() == n_before
+    assert c_wav.read_bytes() == c_before

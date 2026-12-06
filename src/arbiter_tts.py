@@ -402,7 +402,10 @@ def tts_breeze_many(jobs: list[dict], output_dir: Path) -> list[Path]:
     # Only touch the voice manifest when there is real synthesis to do — an
     # all-cached chapter must not require breeze_voices.json to exist.
     manifest = load_breeze_manifest(output_dir)
-    narrator = manifest.get("narrator") or next(iter(manifest.values()))
+    ref_voices = [v for v in manifest.values() if isinstance(v, dict) and "ref_wav" in v]
+    narrator = manifest.get("narrator") if isinstance(manifest.get("narrator"), dict) and "ref_wav" in manifest["narrator"] else (ref_voices[0] if ref_voices else None)
+    if narrator is None:
+        raise ValueError(f"no Breeze reference voice available in {output_dir / 'breeze_voices.json'}")
 
     batches = [todo[i : i + BREEZE_BATCH_LINES] for i in range(0, len(todo), BREEZE_BATCH_LINES)]
 

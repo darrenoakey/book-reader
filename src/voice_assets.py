@@ -85,6 +85,14 @@ def remember_reference(project: Path, engine: str, character: str, description: 
     temporary.replace(path)
 
 
+def _pinned_kokoro_narrator(project: Path, engine: str, character: str) -> str | None:
+    if engine != "breeze" or character != "narrator":
+        return None
+    from src.kokoro_voices import narrator_stock_voice
+
+    return narrator_stock_voice(project)
+
+
 # ##################################################################
 # require materialized voices
 # Validate even when a caller would skip all completed chapters or references.
@@ -100,6 +108,18 @@ def require_materialized_voices(project: Path, engine: str, speakers: set[str] |
             raise ValueError(f"stale Kokoro mapping in {project}; prepare voices before rendering")
         return
     for character in speakers if speakers is not None else voices:
+        pinned = _pinned_kokoro_narrator(project, engine, character)
+        if pinned is not None:
+            entry = reference_manifest(project, engine).get(character)
+            if not isinstance(entry, dict) or entry.get("kokoro_voice") != pinned:
+                raise ValueError(
+                    f"missing or mismatched Kokoro narrator pin ({pinned!r}) in {engine}_voices.json for {project}"
+                )
+            if entry.get("description") != voices[character]["description"]:
+                raise ValueError(
+                    f"stale {engine} narrator pin for {character}: description changed; archive and explicitly recast"
+                )
+            continue
         wav = project / "voices" / f"{character}.wav"
         if not wav.is_file() or wav.stat().st_size < 100:
             raise ValueError(f"missing {engine} reference for {character} in {project}")
@@ -137,7 +157,11 @@ def require_audio_binding(project: Path, directory: Path, engine: str) -> None:
     mapping = reference_manifest(project, "kokoro") if engine == "kokoro" else {}
     current = {}
     for character, voice in voices.items():
-        if engine == "kokoro":
+        pinned = _pinned_kokoro_narrator(project, engine, character)
+        if pinned is not None:
+            spec = reference_manifest(project, engine).get(character, {})
+            inputs = {"engine": "kokoro", "voice": pinned, "speed": spec.get("speed", 1.0)}
+        elif engine == "kokoro":
             spec = mapping[character]
             inputs = {"engine": engine, "voice": spec["voice"], "speed": spec.get("speed", 1.0)}
         else:

@@ -150,13 +150,26 @@ def prepare_breeze_voices(output_dir: Path, only: set[str] | None = None) -> Pat
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
+    from src.kokoro_voices import narrator_stock_voice
+
+    pinned_narrator = narrator_stock_voice(output_dir)
+
     for index, (char_id, info) in enumerate(sorted(descriptions.items())):
         if not isinstance(info, dict):
             continue  # defensive: non-character metadata keys are never designed
         if only is not None and char_id not in only:
             continue
-        ref_wav = voices_dir / f"{char_id}.wav"
         description = (info or {}).get("description") or "A clear neutral voice."
+        if char_id == "narrator" and pinned_narrator is not None:
+            manifest[char_id] = {
+                "kokoro_voice": pinned_narrator,
+                "speed": 1.0,
+                "description": description,
+            }
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            print(f"  breeze voice {index + 1}/{len(descriptions)}: narrator (pinned Kokoro {pinned_narrator})")
+            continue
+        ref_wav = voices_dir / f"{char_id}.wav"
         profile = profile_for(output_dir, char_id, description, plan)
         if char_id in manifest and ref_wav.exists() and ref_wav.stat().st_size >= 100:
             existing = manifest[char_id]
@@ -218,5 +231,6 @@ def load_breeze_manifest(output_dir: Path) -> dict:
     require_materialized_voices(output_dir, "breeze")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     for info in manifest.values():
-        info["ref_wav"] = str(output_dir / info["ref_wav"])
+        if "ref_wav" in info:
+            info["ref_wav"] = str(output_dir / info["ref_wav"])
     return manifest

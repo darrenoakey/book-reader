@@ -45,6 +45,8 @@ SEED_STRIDE = 7919
 # pitch-ceilinged (adult male) profile is redesigned from that calmed, low-cued
 # instruction. Other profiles keep their exact description on every attempt.
 LOW_REGISTER_CUE = "Speaking voice low-pitched, in the chest register."
+HIGH_REGISTER_CUE = "Speaking voice clear and bright, in a higher feminine register."
+
 # Final tier for a pitch-ceilinged profile whose calmed attempts still land
 # just above the ceiling (measured: 171, 165, 164, 161 Hz against 160 Hz):
 # a stronger low-register cue with fresh seeds. The ceiling itself is
@@ -56,20 +58,26 @@ DEEP_DESIGN_ATTEMPTS = 4
 
 
 def design_instructions(description: str, profile: dict | None) -> list[str]:
-    from src.voice_acoustic import strip_loud_delivery
+    from src.voice_acoustic import strip_loud_delivery, strip_low_delivery
     from src.voice_pitch import expected_bounds
 
     bounds = expected_bounds(profile)
-    if bounds is None or bounds[1] is None:
+    if bounds is None:
         return [description] * MAX_DESIGN_ATTEMPTS
-    calmed = (strip_loud_delivery(description) or description).strip()
-    fallback = f"{calmed} {LOW_REGISTER_CUE}"
-    deep = f"{calmed} {DEEP_LOW_REGISTER_CUE}"
-    return (
-        [description] * VERBATIM_DESIGN_ATTEMPTS
-        + [fallback] * (MAX_DESIGN_ATTEMPTS - VERBATIM_DESIGN_ATTEMPTS)
-        + [deep] * DEEP_DESIGN_ATTEMPTS
-    )
+    if bounds[1] is not None:
+        calmed = (strip_loud_delivery(description) or description).strip()
+        fallback = f"{calmed} {LOW_REGISTER_CUE}"
+        deep = f"{calmed} {DEEP_LOW_REGISTER_CUE}"
+        return (
+            [description] * VERBATIM_DESIGN_ATTEMPTS
+            + [fallback] * (MAX_DESIGN_ATTEMPTS - VERBATIM_DESIGN_ATTEMPTS)
+            + [deep] * DEEP_DESIGN_ATTEMPTS
+        )
+    if bounds[0] is not None:
+        lifted = (strip_low_delivery(description) or description).strip()
+        fallback = f"{lifted} {HIGH_REGISTER_CUE}"
+        return [description] * VERBATIM_DESIGN_ATTEMPTS + [fallback] * (MAX_DESIGN_ATTEMPTS - VERBATIM_DESIGN_ATTEMPTS)
+    return [description] * MAX_DESIGN_ATTEMPTS
 
 
 # ##################################################################

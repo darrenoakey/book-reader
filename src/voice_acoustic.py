@@ -210,6 +210,24 @@ def strip_loud_delivery(description: str) -> str:
     return strip_clauses(description, loud_delivery_terms)
 
 
+# Low, hoarse or gravelly delivery. Symmetric to _LOUD_DELIVERY: when a female profile's verbatim
+# Breeze design falls below its speaking pitch floor (e.g. "low-pitched", "hoarse", "rasping" on
+# an older/female/light profile), removing those low-register clauses lets the fallback instruction
+# reach the character's honest feminine pitch floor without changing the stored description.
+_LOW_DELIVERY = re.compile(
+    r"\b(?:low[- ]pitched|low\w*|deep\w*|depth|baritone|bass|hoarse\w*|gravel\w*|rasp\w*|husky|husk\w*|gruff\w*|growl\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def low_delivery_terms(text: str) -> list[str]:
+    return list(dict.fromkeys(match.group().lower() for match in _LOW_DELIVERY.finditer(text)))
+
+
+def strip_low_delivery(description: str) -> str:
+    return strip_clauses(description, low_delivery_terms)
+
+
 _DECADES = {"twenties": 20, "thirties": 30, "forties": 40, "fifties": 50, "sixties": 60, "seventies": 70, "eighties": 80, "nineties": 90}
 # one stated age RANGE: "late 30s to 40s", "mid 30s-40s", "fifties or sixties"
 _RANGE_END = r"(?:(?:early|mid(?:dle)?|late)\s+)?(?:\d{1,3}s?|" + "|".join(_DECADES) + r")"

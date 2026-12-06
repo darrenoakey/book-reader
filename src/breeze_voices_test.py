@@ -263,3 +263,21 @@ def test_breeze_pinned_kokoro_narrator_and_audio_binding(tmp_path: Path) -> None
     (out / "narrator_stock_voice.txt").write_text("bf_emma\n", encoding="utf-8")
     with pytest.raises(ValueError, match="mismatched Kokoro narrator pin"):
         require_materialized_voices(out, "breeze")
+
+
+# ##################################################################
+# test symmetric female high-register design fallback
+# floor-bounded female profiles try verbatim first, then strip contradictory
+# low/hoarse delivery clauses and append HIGH_REGISTER_CUE.
+def test_design_instructions_symmetric_female_floor_fallback() -> None:
+    from src.breeze_voices import HIGH_REGISTER_CUE, VERBATIM_DESIGN_ATTEMPTS, design_instructions
+
+    desc = "Female, elderly speaker with a light vocal size. The voice is notably low-pitched and hoarse. Pace is slow."
+    profile = {"gender": "female", "age_band": "older", "vocal_size": "light"}
+    plan = design_instructions(desc, profile)
+    assert plan[:VERBATIM_DESIGN_ATTEMPTS] == [desc] * VERBATIM_DESIGN_ATTEMPTS
+    for fallback in plan[VERBATIM_DESIGN_ATTEMPTS:]:
+        assert HIGH_REGISTER_CUE in fallback
+        assert "low-pitched" not in fallback.lower()
+        assert "hoarse" not in fallback.lower()
+        assert "Pace is slow." in fallback

@@ -146,6 +146,19 @@ def test_html_to_text() -> None:
     assert "\n\n" in text
 
 
+def test_html_to_text_does_not_duplicate_nested_div_paragraphs() -> None:
+    html = (
+        "<html><body>"
+        '<div class="chapter"><h1>Part One</h1>'
+        "<p>Unique opening line.</p><p>Unique closing line.</p>"
+        "</div></body></html>"
+    )
+    text = html_to_text(html)
+    assert text.count("Part One") == 1
+    assert text.count("Unique opening line.") == 1
+    assert text.count("Unique closing line.") == 1
+
+
 # ##################################################################
 # test extract chapters
 # verify chapter extraction from epub

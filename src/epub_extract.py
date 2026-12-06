@@ -35,6 +35,9 @@ def normalize_name(name: str) -> str:
     return name
 
 
+BLOCK_TAGS = ("p", "h1", "h2", "h3", "h4", "h5", "h6", "div", "blockquote")
+
+
 # ##################################################################
 # html to text
 # convert html content to plain text preserving paragraph breaks
@@ -43,7 +46,11 @@ def html_to_text(html_content: str) -> str:
     for script in soup(["script", "style"]):
         script.decompose()
     paragraphs = []
-    for element in soup.find_all(["p", "h1", "h2", "h3", "h4", "h5", "h6", "div", "blockquote"]):
+    for element in soup.find_all(BLOCK_TAGS):
+        # Skip container blocks (such as <div class="chapter"> wrapping <p>
+        # elements) so descendant blocks are not emitted a second time.
+        if element.find(BLOCK_TAGS) is not None:
+            continue
         text = element.get_text(separator=" ", strip=True)
         if text:
             paragraphs.append(text)
@@ -96,17 +103,31 @@ Reply with exactly one word: CONTENT or NONCONTENT"""
 
 # ##################################################################
 # trim non content
-# scan from front and back using haiku to find where real content starts/ends
+# scan from front and back using haiku to find where real content starts/ends.
+# Commercial EPUBs often place a short teaser/blurb before the copyright page,
+# so front scanning requires two consecutive CONTENT items (or end of list) to
+# confirm the body has begun; any NONCONTENT item seen before that advances
+# start past it.
 async def trim_non_content(candidates: list[dict]) -> list[dict]:
     if not candidates:
         return candidates
     start = 0
+    consecutive = 0
+    found_any = False
     for i in range(len(candidates)):
         is_content = await classify_is_content(candidates[i]["text"], candidates[i]["filename"])
         if is_content:
-            start = i
-            break
-    else:
+            if not found_any:
+                start = i
+                found_any = True
+            consecutive += 1
+            if consecutive >= 2:
+                break
+        else:
+            consecutive = 0
+            found_any = False
+            start = i + 1
+    if not found_any:
         return []
     end = len(candidates) - 1
     for i in range(len(candidates) - 1, start - 1, -1):

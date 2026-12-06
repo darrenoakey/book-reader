@@ -632,161 +632,49 @@ async def build_cast_plan_sectioned(
     rows = cast_input(characters, contexts, stated)
     rows = sorted(rows, key=lambda row: row["id"])
     section_plans: list[dict] = []
-    for start in range(0, len(rows), SECTION_CHARACTERS):
-        section = rows[start : start + SECTION_CHARACTERS]
-        prompt = _section_prompt(section, story_context, relations_text)
-        section_known = {row["id"] for row in section}
-        # a section answer that is malformed or drops/invents identities is retried on the
-        # same bounded prompt (the model is nondeterministic across attempts); after
-        # SECTION_MAX_ATTEMPTS the section fails closed and no plan is persisted.
+
+    async def _plan_chunk(chunk: list[dict], label: str) -> None:
+        prompt = _section_prompt(chunk, story_context, relations_text)
+        known = {row["id"] for row in chunk}
         normalized = None
+        raw: dict = {}
         last_error: ValueError | None = None
         for attempt in range(1, SECTION_MAX_ATTEMPTS + 1):
             raw_text = (
                 await ask(
                     prompt,
                     temperature=0.2,
-                    max_tokens=section_max_tokens(len(section)),
+                    max_tokens=section_max_tokens(len(chunk)),
                     root=cache_root,
                     timeout=request_timeout,
                 )
             ).strip()
             try:
                 raw = parse_plan(raw_text)
-                normalized = normalize_plan(raw, section_known, section)
+                normalized = normalize_plan(raw, known, chunk)
                 break
             except ValueError as error:
                 last_error = error
-                print(f"  cast plan section {start // SECTION_CHARACTERS + 1} attempt {attempt} invalid: {error}")
-        if normalized is None and len(section) > 2:
-            # systematic omission (the model keeps dropping the same identities from an
-            # 8-character section): halve the section so it can attend to every identity.
-            # Deterministic — the same split happens on every run — and bounded: a
-            # 2-character section that still fails closes the plan.
-            print(
-                f"  cast plan section {start // SECTION_CHARACTERS + 1} failed after "
-                f"{SECTION_MAX_ATTEMPTS} attempts ({last_error}); splitting {len(section)} -> halves"
-            )
-            for half_start in (0, len(section) // 2):
-                half = section[half_start : half_start + max(1, len(section) // 2)]
-                if not half:
-                    continue
-                half_prompt = _section_prompt(half, story_context, relations_text)
-                half_known = {row["id"] for row in half}
-                half_normalized = None
-                half_error: ValueError | None = None
-                for attempt in range(1, SECTION_MAX_ATTEMPTS + 1):
-                    raw_text = (
-                        await ask(
-                            half_prompt,
-                            temperature=0.2,
-                            max_tokens=section_max_tokens(len(half)),
-                            root=cache_root,
-                            timeout=request_timeout,
-                        )
-                    ).strip()
-                    try:
-                        raw = parse_plan(raw_text)
-                        half_normalized = normalize_plan(raw, half_known, half)
-                        break
-                    except ValueError as error:
-                        half_error = error
-                        print(f"  cast plan half-section attempt {attempt} invalid: {error}")
-                if half_normalized is None and len(half) > 2:
-                    # a 4-character half that keeps dropping the same identity (White Dragon:
-                    # meers) splits once more into pairs — the same deterministic halving, one
-                    # level deeper. Only a 2-character section that still fails closes the plan.
-                    print(
-                        f"  cast plan half-section failed after {SECTION_MAX_ATTEMPTS} attempts ({half_error}); "
-                        f"splitting {len(half)} -> pairs"
-                    )
-                    for pair_start in range(0, len(half), 2):
-                        pair = half[pair_start : pair_start + 2]
-                        pair_prompt = _section_prompt(pair, story_context, relations_text)
-                        pair_known = {row["id"] for row in pair}
-                        pair_normalized = None
-                        pair_error: ValueError | None = None
-                        for attempt in range(1, SECTION_MAX_ATTEMPTS + 1):
-                            raw_text = (
-                                await ask(
-                                    pair_prompt,
-                                    temperature=0.2,
-                                    max_tokens=section_max_tokens(len(pair)),
-                                    root=cache_root,
-                                    timeout=request_timeout,
-                                )
-                            ).strip()
-                            try:
-                                raw = parse_plan(raw_text)
-                                pair_normalized = normalize_plan(raw, pair_known, pair)
-                                break
-                            except ValueError as error:
-                                pair_error = error
-                                print(f"  cast plan pair-section attempt {attempt} invalid: {error}")
-                        if pair_normalized is None and len(pair) > 1:
-                            print(
-                                f"  cast plan pair-section failed after {SECTION_MAX_ATTEMPTS} attempts ({pair_error}); "
-                                f"splitting {len(pair)} -> singles"
-                            )
-                            for single in pair:
-                                single_rows = [single]
-                                single_prompt = _section_prompt(single_rows, story_context, relations_text)
-                                single_known = {single["id"]}
-                                single_normalized = None
-                                single_error: ValueError | None = None
-                                for attempt in range(1, SECTION_MAX_ATTEMPTS + 1):
-                                    raw_text = (
-                                        await ask(
-                                            single_prompt,
-                                            temperature=0.2,
-                                            max_tokens=section_max_tokens(1),
-                                            root=cache_root,
-                                            timeout=request_timeout,
-                                        )
-                                    ).strip()
-                                    try:
-                                        raw = parse_plan(raw_text)
-                                        single_normalized = normalize_plan(raw, single_known, single_rows)
-                                        break
-                                    except ValueError as error:
-                                        single_error = error
-                                        print(f"  cast plan single-section attempt {attempt} invalid: {error}")
-                                if single_normalized is None:
-                                    raise ValueError(
-                                        f"cast plan single-section failed after {SECTION_MAX_ATTEMPTS} attempts: {single_error}"
-                                    )
-                                for char_id, entry in single_normalized["characters"].items():
-                                    raw_entry = raw.get("characters", {}).get(char_id, {}) if isinstance(raw.get("characters"), dict) else {}
-                                    entry["origin_hint"] = str(raw_entry.get("origin_hint") or "").strip()[:120]
-                                section_plans.append(single_normalized["characters"])
-                            continue
-                        if pair_normalized is None:
-                            raise ValueError(
-                                f"cast plan pair-section failed after {SECTION_MAX_ATTEMPTS} attempts: {pair_error}"
-                            )
-                        for char_id, entry in pair_normalized["characters"].items():
-                            raw_entry = raw.get("characters", {}).get(char_id, {}) if isinstance(raw.get("characters"), dict) else {}
-                            entry["origin_hint"] = str(raw_entry.get("origin_hint") or "").strip()[:120]
-                        section_plans.append(pair_normalized["characters"])
-                    continue
-                if half_normalized is None:
-                    raise ValueError(
-                        f"cast plan half-section failed after {SECTION_MAX_ATTEMPTS} attempts: {half_error}"
-                    )
-                for char_id, entry in half_normalized["characters"].items():
-                    raw_entry = raw.get("characters", {}).get(char_id, {}) if isinstance(raw.get("characters"), dict) else {}
-                    entry["origin_hint"] = str(raw_entry.get("origin_hint") or "").strip()[:120]
-                section_plans.append(half_normalized["characters"])
-            continue
-        if normalized is None:
-            raise ValueError(
-                f"cast plan section {start // SECTION_CHARACTERS + 1} failed after "
-                f"{SECTION_MAX_ATTEMPTS} attempts: {last_error}"
-            )
-        for char_id, entry in normalized["characters"].items():
-            raw_entry = raw.get("characters", {}).get(char_id, {}) if isinstance(raw.get("characters"), dict) else {}
-            entry["origin_hint"] = str(raw_entry.get("origin_hint") or "").strip()[:120]
-        section_plans.append(normalized["characters"])
+                print(f"  cast plan {label} attempt {attempt} invalid: {error}")
+        if normalized is not None:
+            for char_id, entry in normalized["characters"].items():
+                raw_entry = raw.get("characters", {}).get(char_id, {}) if isinstance(raw.get("characters"), dict) else {}
+                entry["origin_hint"] = str(raw_entry.get("origin_hint") or "").strip()[:120]
+            section_plans.append(normalized["characters"])
+            return
+        if len(chunk) <= 1:
+            raise ValueError(f"cast plan {label} failed after {SECTION_MAX_ATTEMPTS} attempts: {last_error}")
+        mid = len(chunk) // 2
+        print(
+            f"  cast plan {label} failed after {SECTION_MAX_ATTEMPTS} attempts ({last_error}); "
+            f"splitting {len(chunk)} -> {mid}+{len(chunk) - mid}"
+        )
+        await _plan_chunk(chunk[:mid], f"{label}a")
+        await _plan_chunk(chunk[mid:], f"{label}b")
+
+    for start in range(0, len(rows), SECTION_CHARACTERS):
+        section = rows[start : start + SECTION_CHARACTERS]
+        await _plan_chunk(section, f"section {start // SECTION_CHARACTERS + 1}")
     merged = _merge_sections(section_plans, rows)
     return merged
 

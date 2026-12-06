@@ -375,12 +375,13 @@ def ask_sync(
         {"role": "user", "content": prompt}
     ]
     attempt = permanent_failures = 0
+    active_schema = response_schema
     while max_attempts is None or attempt < max_attempts:
         attempt += 1
         backend = select_backend(config)
         if routing_events is not None:
             routing_events.append(backend.model)
-        url, payload = request_for(backend, messages, temperature, max_tokens, response_schema)
+        url, payload = request_for(backend, messages, temperature, max_tokens, active_schema)
         scope = _CALL_SCOPE.get()
         phase_call = None
         if scope is not None:
@@ -419,7 +420,19 @@ def ask_sync(
                 raise RuntimeError(
                     f"LLM endpoint {url} denied action (HTTP {error.code}); check endpoint authorization"
                 ) from error
-            if 400 <= error.code < 500:
+            if error.code == 501 and active_schema is not None and backend.style == "ollama":
+                # Native Ollama endpoints that do not implement structured output
+                # return HTTP 501 ("structured output is unavailable") when given a
+                # `format` schema; drop only the server-side grammar constraint on
+                # the same selected route and rely on the caller's JSON/semantic
+                # validation instead of spinning forever on 501.
+                active_schema = None
+                print(
+                    f"  llm ({backend.model}) HTTP 501 (structured output unavailable); "
+                    "retrying same route without response_schema"
+                )
+                continue
+            if 400 <= error.code < 500 or error.code == 501:
                 permanent_failures += 1
                 if permanent_failures >= PERMANENT_HTTP_ATTEMPTS:
                     raise RuntimeError(

@@ -216,3 +216,66 @@ def test_openai_payload_carries_seed_and_ollama_refuses_it() -> None:
     assert "seed" not in json.loads(request_for(openai, messages, 0.0, 64, None)[1])
     with pytest.raises(ValueError, match="openai"):
         request_for(BACKUP, messages, 0.15, 64, None, 1729)
+
+
+# ##################################################################
+# test ollama http 501 structured output recovery and bounded failure
+# an Ollama server that rejects `format` with HTTP 501 retries the same route
+# without `format`; a server that still returns 501 without `format` fails closed.
+def test_ollama_http_501_drops_schema_and_bounds_permanent_501() -> None:
+    import http.server
+    import threading
+
+    seen_formats: list[object] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+            seen_formats.append(body.get("format"))
+            if "format" in body:
+                self.send_response(501)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"structured output is unavailable"}')
+                return
+            if body["messages"][-1]["content"] == "ALWAYS_501":
+                self.send_response(501)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"not implemented"}')
+                return
+            reply = json.dumps({"message": {"content": '{"ok": true}'}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        backend = Backend(f"http://{host}:{port}", "127.0.0.1", "test-ollama", "ollama", 4096, False)
+        config = RouterConfig(backend, backend, 1)
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+        events: list[str] = []
+        result = ask_sync(
+            "return json",
+            response_schema=schema,
+            config=config,
+            max_attempts=3,
+            timeout=5,
+            routing_events=events,
+        )
+        assert result == '{"ok": true}'
+        assert events == ["test-ollama", "test-ollama"]
+        assert seen_formats == [schema, None]
+
+        with pytest.raises(RuntimeError, match="permanent HTTP 501"):
+            ask_sync("ALWAYS_501", config=config, max_attempts=5, timeout=5)
+    finally:
+        server.shutdown()
+        server.server_close()

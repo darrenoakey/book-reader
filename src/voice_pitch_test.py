@@ -212,12 +212,13 @@ def test_design_fails_closed_when_every_seed_contradicts_profile(tmp_path: Path)
 def test_design_instructions_fall_back_to_calm_low_register_for_adult_males() -> None:
     from src.breeze_voices import (
         DEEP_LOW_REGISTER_CUE,
+        HIGH_REGISTER_CUE,
         LOW_REGISTER_CUE,
         MAX_DESIGN_ATTEMPTS,
         VERBATIM_DESIGN_ATTEMPTS,
         design_instructions,
     )
-    from src.voice_acoustic import loud_delivery_terms, strip_loud_delivery
+    from src.voice_acoustic import loud_delivery_terms, strip_loud_delivery, strip_low_delivery
 
     calm = strip_loud_delivery(LOUD_DESCRIPTION)
     assert not loud_delivery_terms(calm)
@@ -234,7 +235,9 @@ def test_design_instructions_fall_back_to_calm_low_register_for_adult_males() ->
     assert all(DEEP_LOW_REGISTER_CUE in step for step in quiet[MAX_DESIGN_ATTEMPTS:])
     teen = {"gender": "male", "age_band": "teen", "vocal_size": "light"}
     assert design_instructions(LOUD_DESCRIPTION, teen) == [LOUD_DESCRIPTION] * MAX_DESIGN_ATTEMPTS
-    assert design_instructions(LOUD_DESCRIPTION, ADULT_FEMALE) == [LOUD_DESCRIPTION] * MAX_DESIGN_ATTEMPTS
+    female_plan = design_instructions(LOUD_DESCRIPTION, ADULT_FEMALE)
+    assert female_plan[:VERBATIM_DESIGN_ATTEMPTS] == [LOUD_DESCRIPTION] * VERBATIM_DESIGN_ATTEMPTS
+    assert set(female_plan[VERBATIM_DESIGN_ATTEMPTS:]) == {f"{strip_low_delivery(LOUD_DESCRIPTION)} {HIGH_REGISTER_CUE}"}
 
 
 def test_loud_design_rejected_for_pitch_is_redesigned_with_calm_instruction(tmp_path: Path) -> None:

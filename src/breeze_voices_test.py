@@ -270,7 +270,11 @@ def test_breeze_pinned_kokoro_narrator_and_audio_binding(tmp_path: Path) -> None
 # floor-bounded female profiles try verbatim first, then strip contradictory
 # low/hoarse delivery clauses and append HIGH_REGISTER_CUE.
 def test_design_instructions_symmetric_female_floor_fallback() -> None:
-    from src.breeze_voices import HIGH_REGISTER_CUE, VERBATIM_DESIGN_ATTEMPTS, design_instructions
+    from src.breeze_voices import (
+        HIGH_REGISTER_CUE,
+        VERBATIM_DESIGN_ATTEMPTS,
+        design_instructions,
+    )
 
     desc = "Female, elderly speaker with a light vocal size. The voice is notably low-pitched and hoarse. Pace is slow."
     profile = {"gender": "female", "age_band": "older", "vocal_size": "light"}

@@ -322,3 +322,67 @@ def test_derive_playback_wav_fails_closed_on_overlong_silent_vocals(
         )
     assert raw_wav.read_bytes() == raw_before
     assert not list(music_gen.derived_cache_dir(tmp_path).glob("*.wav"))
+
+
+def test_derive_playback_wav_falls_back_to_transcribe_when_demucs_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+
+    sr = 24000
+    dur = 32.0
+    t = np.arange(round(dur * sr), dtype=np.float32) / sr
+    mix = 0.20 * np.sin(2.0 * np.pi * 220.0 * t)
+    raw_wav = tmp_path / "music" / "song_fb.wav"
+    _write_pcm16_wav(raw_wav, mix, sr)
+
+    stt_payload = json.dumps({
+        "text": "Drummer beat and piper blow",
+        "segments": [
+            {"id": 0, "start": 10.0, "end": 18.0, "text": "Drummer beat and piper blow", "words": [
+                {"word": "Drummer", "start": 10.0, "end": 11.0},
+                {"word": "blow", "start": 17.0, "end": 18.0},
+            ]},
+        ],
+    }).encode("utf-8")
+
+    class DemucsDownTranscribeOk:
+        def submit(self, job_type, who=None, why=None, **params):
+            return f"{job_type}-1"
+
+        def status(self, job_id):
+            if job_id.startswith("demucs"):
+                return {"status": "failed", "error": "nvmlInit_v2_() INTERNAL ASSERT FAILED"}
+            return {"status": "completed", "result": {"data": _b64(stt_payload)}}
+
+    monkeypatch.setattr(music_gen, "_client", lambda timeout=60: DemucsDownTranscribeOk())
+    out = music_gen.derive_playback_wav(
+        tmp_path, raw_wav, sid="song_fb", lyrics="Drummer, beat, and piper, blow", title="Ballad",
+        event=lambda _e: None,
+    )
+    assert out.is_file()
+    meta = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["timing_source"] == "whisper_transcribe"
+    assert meta["transcribe_job_id"] == "transcribe-1"
+    assert meta["plan"]["kept_instrumental_seconds"] <= music_gen.MAX_INSTRUMENTAL_SECONDS + 0.05
+    # Vocal span (~9.65..18.35 = 8.7s) + <=10s instrumental = ~18.7s (trimmed from 32s)
+    assert 17.0 <= meta["derived_duration"] <= 20.0
+
+    # Fail closed if demucs fails AND transcribe returns no vocal segments
+    empty_stt = json.dumps({"text": "", "segments": []}).encode("utf-8")
+
+    class BothNoVocals:
+        def submit(self, job_type, who=None, why=None, **params):
+            return f"{job_type}-2"
+
+        def status(self, job_id):
+            if job_id.startswith("demucs"):
+                return {"status": "failed", "error": "nvmlInit_v2_() INTERNAL ASSERT FAILED"}
+            return {"status": "completed", "result": {"data": _b64(empty_stt)}}
+
+    monkeypatch.setattr(music_gen, "_client", lambda timeout=60: BothNoVocals())
+    with pytest.raises(music_gen.MusicGenerationError, match="no vocal spans detected"):
+        music_gen.derive_playback_wav(
+            tmp_path, raw_wav, sid="song_fb2", lyrics="Words", title="Empty",
+            version=music_gen.DERIVED_MUSIC_VERSION + 1, event=lambda _e: None,
+        )

@@ -553,6 +553,85 @@ def separate_vocal_stem(
     return raw, job_id
 
 
+TRANSCRIBE_JOB_TYPE = "transcribe"
+TRANSCRIBE_WORD_PAD_SEC = 0.35
+
+
+# ##################################################################
+# detect vocal spans via transcribe
+# fallback vocal timing via Arbiter whisper-large word/segment timestamps when
+# demucs stem separation is unavailable (e.g. worker CUDA/NVML failure).
+# Never fabricates spans: returns [] if no timed words/segments are found.
+def detect_vocal_spans_via_transcribe(
+    source_wav: Path,
+    duration: float,
+    *,
+    title: str = "",
+    sid: str = "",
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    event: Event | None = None,
+) -> tuple[list[tuple[float, float]], str]:
+    client = _client(120)
+    encoded = base64.b64encode(source_wav.read_bytes()).decode("ascii")
+    try:
+        job_id = client.submit(
+            TRANSCRIBE_JOB_TYPE,
+            who="book-reader",
+            why=f"vocal timing fallback: {title or sid or source_wav.stem}",
+            audio=encoded,
+            language="en",
+        )
+    except Exception as error:
+        raise MusicGenerationError(f"submit {TRANSCRIBE_JOB_TYPE} failed: {error}") from error
+    job = _poll_until_terminal(client, job_id, timeout, event)
+    if job.get("status") != "completed":
+        raise MusicGenerationError(f"transcribe job {job_id} {job.get('status')}: {job.get('error')}")
+    result = job.get("result") or {}
+    payload_raw = result.get("data")
+    if isinstance(payload_raw, str):
+        try:
+            payload = json.loads(base64.b64decode(payload_raw).decode("utf-8"))
+        except Exception as error:
+            raise MusicGenerationError(f"transcribe job {job_id} returned unreadable JSON: {error}") from error
+    elif isinstance(payload_raw, dict):
+        payload = payload_raw
+    else:
+        payload = result
+    segments = payload.get("segments") if isinstance(payload, dict) else None
+    if not isinstance(segments, list):
+        return [], job_id
+    raw_spans: list[tuple[float, float]] = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        words = seg.get("words")
+        if isinstance(words, list) and words:
+            starts = [float(w["start"]) for w in words if isinstance(w, dict) and w.get("start") is not None]
+            ends = [float(w["end"]) for w in words if isinstance(w, dict) and w.get("end") is not None]
+            if starts and ends:
+                s = max(0.0, min(starts) - TRANSCRIBE_WORD_PAD_SEC)
+                e = min(duration, max(ends) + TRANSCRIBE_WORD_PAD_SEC)
+                if e > s:
+                    raw_spans.append((s, e))
+                continue
+        if seg.get("start") is not None and seg.get("end") is not None:
+            s = max(0.0, float(seg["start"]) - TRANSCRIBE_WORD_PAD_SEC)
+            e = min(duration, float(seg["end"]) + TRANSCRIBE_WORD_PAD_SEC)
+            if e > s:
+                raw_spans.append((s, e))
+    if not raw_spans:
+        return [], job_id
+    raw_spans.sort()
+    merged: list[tuple[float, float]] = [raw_spans[0]]
+    for s, e in raw_spans[1:]:
+        ps, pe = merged[-1]
+        if s - pe <= MERGE_VOCAL_GAP_SEC:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return [(round(s, 4), round(e, 4)) for s, e in merged], job_id
+
+
 # ##################################################################
 # frame dbfs
 # compute per-frame RMS level in dBFS over fixed-duration windows
@@ -936,6 +1015,9 @@ def derive_playback_wav(
     samples, sr = _read_mono_float(source_wav, target_rate=SAMPLE_RATE)
     duration = len(samples) / float(sr) if sr > 0 else 0.0
     demucs_job_id: str | None = None
+    transcribe_job_id: str | None = None
+    timing_source: str = "within_cap"
+    demucs_fallback_error: str | None = None
 
     if vocal_spans is None and duration <= float(max_instrumental_seconds) + 1e-6:
         plan = {
@@ -952,22 +1034,38 @@ def derive_playback_wav(
         }
     else:
         if vocal_spans is None:
-            vocals_bytes, demucs_job_id = separate_vocal_stem(
-                source_wav, title=title, sid=sid, timeout=timeout, event=event
-            )
-            directory = derived_cache_dir(output_dir, version=version)
-            directory.mkdir(parents=True, exist_ok=True)
-            fd, tmp_v = tempfile.mkstemp(dir=directory, prefix=key + ".", suffix=".vocals.wav")
             try:
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(vocals_bytes)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                detected_spans = detect_vocal_spans(Path(tmp_v), source_wav)
-            finally:
-                Path(tmp_v).unlink(missing_ok=True)
+                vocals_bytes, demucs_job_id = separate_vocal_stem(
+                    source_wav, title=title, sid=sid, timeout=timeout, event=event
+                )
+                directory = derived_cache_dir(output_dir, version=version)
+                directory.mkdir(parents=True, exist_ok=True)
+                fd, tmp_v = tempfile.mkstemp(dir=directory, prefix=key + ".", suffix=".vocals.wav")
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(vocals_bytes)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    detected_spans = detect_vocal_spans(Path(tmp_v), source_wav)
+                finally:
+                    Path(tmp_v).unlink(missing_ok=True)
+                timing_source = "demucs"
+            except MusicGenerationError as demucs_err:
+                if not has_lyrics:
+                    raise
+                demucs_fallback_error = str(demucs_err)
+                try:
+                    detected_spans, transcribe_job_id = detect_vocal_spans_via_transcribe(
+                        source_wav, duration, title=title, sid=sid, timeout=timeout, event=event
+                    )
+                except MusicGenerationError as stt_err:
+                    raise MusicGenerationError(
+                        f"{demucs_err}; whisper transcribe fallback also failed: {stt_err}"
+                    ) from stt_err
+                timing_source = "whisper_transcribe"
         else:
             detected_spans = list(vocal_spans)
+            timing_source = "supplied"
         if has_lyrics and not detected_spans:
             raise MusicGenerationError(
                 f"no vocal spans detected in overlong sung cue {title or sid!r} "
@@ -995,7 +1093,10 @@ def derive_playback_wav(
         "derived_sha256": _sha256_file(out_wav),
         "max_instrumental_seconds": round(float(max_instrumental_seconds), 4),
         "has_lyrics": has_lyrics,
+        "timing_source": timing_source,
         "demucs_job_id": demucs_job_id,
+        "transcribe_job_id": transcribe_job_id,
+        **({"demucs_fallback_error": demucs_fallback_error} if demucs_fallback_error else {}),
         "derived_duration": round(derived_duration, 4),
         "plan": plan,
     }

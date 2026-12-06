@@ -301,32 +301,11 @@ def test_derive_uses_intersection_of_all_constraints(monkeypatch) -> None:
     assert validate_plan(plan) == []
 
 
-def test_live_repair_retries_malformed_json_then_applies_valid_answer(monkeypatch) -> None:
-    plan = _plan(
-        {"wren": _profile("teen", "15"), "wren_mother": _profile("older", "80")},
-        [{"a": "wren_mother", "rel": "parent_of", "b": "wren"}],
-        {"wren": [{"interval": (15, 15), "book": "b1", "chapter": "01", "quote": "fifteen", "earlier": False}]},
-    )
-    replies = iter([
-        '{"characters": {"wren_mother": {"age_band": "middle_aged", "reason": "unterminated',
-        json.dumps({"characters": {"wren_mother": {"age_band": "middle_aged", "approx_age": "42", "reason": "mother of 15-year-old"}}}),
-    ])
-
-    async def answer(prompt, **kwargs):
-        return next(replies)
-
-    monkeypatch.setattr("src.cast_plan.ask", answer)
-    verdict = asyncio.run(enforce_age_coherence(plan, None))
-    assert verdict["status"] == "repaired"
-    assert plan["characters"]["wren_mother"]["approx_age"] == "42"
-    assert validate_plan(plan) == []
-
-
 def test_live_repair_retries_on_malformed_json(monkeypatch) -> None:
     plan = _plan(
         {
-            "wren": _row("teen", "15"),
-            "wren_mother": _row("older", "80"),
+            "wren": _row("female", "teen", "15"),
+            "wren_mother": _row("female", "older", "80"),
         },
         [{"a": "wren_mother", "rel": "parent_of", "b": "wren"}],
     )

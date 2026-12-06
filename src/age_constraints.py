@@ -96,6 +96,8 @@ _PIECE = re.compile(
 _LESS = re.compile(r"\b(?:not yet|not|under|younger than|less than|below)\s+(?:quite\s*)?$")
 _MORE = re.compile(r"\b(?:over|older than|more than|above|past)\s*$")
 _ABOUT = re.compile(r"\b(?:about|around|approximately|roughly|circa|nearly|almost|~)\s*$")
+_ELAPSED_AGO = re.compile(r"^\s+(?:[a-z'-]+\s+){0,2}ago\b")
+_AGE_UNIT = re.compile(r"^\s*(?:-\s*)?(?:years?|yrs?|turns?|summers?|winters?|months?)\b")
 
 
 def _span_part(lo: int, hi: int, qual: str | None) -> tuple[int, int]:
@@ -123,6 +125,9 @@ def parse_age_text(text: str | None) -> tuple[int, int] | None:
         if qual and qual.startswith("mid"):
             qual = "mid"
         before = lowered[: match.start()]
+        after = lowered[match.end() :]
+        if _ELAPSED_AGO.search(after):
+            continue
         if match.group("teens"):
             found.append(_span_part(13, 19, qual))
             continue
@@ -130,7 +135,10 @@ def parse_age_text(text: str | None) -> tuple[int, int] | None:
             base = _DECADE_WORDS[match.group("decade_word")]
             found.append(_span_part(base, base + 9, qual))
             continue
-        value = _number(match.group("num").strip())
+        raw_num = match.group("num").strip()
+        if raw_num == "one" and not _AGE_UNIT.search(after):
+            continue
+        value = _number(raw_num)
         if value is None or (value == 0 and not match.group("plural")):
             continue
         if match.group("plural") and value % 10 == 0 and value >= 10:

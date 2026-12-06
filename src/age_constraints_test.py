@@ -52,9 +52,27 @@ def test_parse_age_text(text: str, interval: tuple[int, int]) -> None:
     assert parse_age_text(text) == interval
 
 
-@pytest.mark.parametrize("text", ["", None, "unknown", "elderly", "she often sang alone"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        None,
+        "unknown",
+        "elderly",
+        "she often sang alone",
+        "his manner soldierly and confident for one relatively young.",
+        "the one ten full Turns ago that had then sent her",
+        "not the youngster of fifteen Turns ago",
+        "twenty years ago he left the harbor",
+    ],
+)
 def test_parse_age_text_states_no_age(text) -> None:
     assert parse_age_text(text) is None
+
+
+def test_parse_age_text_keeps_explicit_one_year_old() -> None:
+    assert parse_age_text("one year old") == (1, 1)
+    assert parse_age_text("one-year-old infant") == (1, 1)
 
 
 def test_age_interval_falls_back_to_the_band_then_unbounded() -> None:

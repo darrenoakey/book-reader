@@ -74,3 +74,50 @@ def test_timeout_is_forwarded_at_each_transport_boundary() -> None:
         for call in calls:
             assert any(kw.arg == "timeout" and isinstance(kw.value, ast.Name)
                        and kw.value.id == "timeout" for kw in call.keywords)
+
+
+def test_ask_cached_async_propagates_cast_router_scope_across_executor() -> None:
+    import http.server
+    import threading
+
+    from src.casting_llm import cast_router_scope
+
+    seen_paths: list[str] = []
+
+    class _OllamaLoopback(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            seen_paths.append(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps({"message": {"content": "scoped-ok"}, "done": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OllamaLoopback)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        backend = llm.Backend(
+            url=f"http://127.0.0.1:{port}",
+            ping_host="127.0.0.1",
+            model="test-scoped",
+            style="ollama",
+            num_ctx=4096,
+            think=False,
+            expected_identity=None,
+        )
+        scoped = llm.RouterConfig(primary=backend, backup=backend, concurrency=1)
+        with cast_router_scope(scoped):
+            reply = asyncio.run(ask_cached_async("ping", max_attempts=1, timeout=10.0))
+        assert reply == "scoped-ok"
+        assert seen_paths == ["/api/chat"]
+    finally:
+        server.shutdown()
+        server.server_close()

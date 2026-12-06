@@ -198,12 +198,15 @@ async def ask_cached_async(
     timeout: float = 300.0,
     config: llm.RouterConfig | None = None,
 ) -> str:
+    # ContextVars do not cross loop.run_in_executor into the worker thread;
+    # capture the active scoped casting router on the event-loop thread first.
+    resolved_config = config if config is not None else _ACTIVE_CAST_ROUTER.get()
     loop = asyncio.get_running_loop()
     async with llm._semaphore():
         return await loop.run_in_executor(
             None,
             lambda: ask_cached(
                 prompt, temperature=temperature, max_tokens=max_tokens, root=root, max_attempts=max_attempts,
-                response_schema=response_schema, timeout=timeout, config=config,
+                response_schema=response_schema, timeout=timeout, config=resolved_config,
             ),
         )

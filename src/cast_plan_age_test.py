@@ -302,13 +302,7 @@ def test_derive_uses_intersection_of_all_constraints(monkeypatch) -> None:
 
 
 def test_live_repair_retries_on_malformed_json(monkeypatch) -> None:
-    plan = _plan(
-        {
-            "wren": _row("female", "teen", "15"),
-            "wren_mother": _row("female", "older", "80"),
-        },
-        [{"a": "wren_mother", "rel": "parent_of", "b": "wren"}],
-    )
+    plan = _plan("80", "older")
     replies = iter([
         '{"characters": {"wren_mother": {"age_band": "middle_aged", "reason": "unterminated',
         json.dumps({"characters": {"wren_mother": {"age_band": "middle_aged", "approx_age": "42", "reason": "parent of 15-year-old"}}}),

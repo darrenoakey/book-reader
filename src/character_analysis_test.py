@@ -38,6 +38,19 @@ def test_merge_character_info() -> None:
     assert "He likes coffee." in merged["john"]["bio"]
 
 
+def test_merge_character_info_drops_unstamped_voice_evidence() -> None:
+    # The model's raw voice_evidence (missing book/chapter/kind provenance) must
+    # NOT be copied into the merged cast: attach_voice_evidence is the only
+    # path that stamps provenance, and record_book must never receive an
+    # unstamped item (it fails closed).
+    chapters = [
+        {"characters": {"flar": {"name": "F'lar", "details": "Bronze rider.",
+                                 "voice_evidence": [{"aspect": "manner", "quote": "he drawled", "fact": "drawl"}]}}},
+    ]
+    merged = merge_character_info(chapters)
+    assert "voice_evidence" not in merged["flar"]
+
+
 # ##################################################################
 # per-character voice evidence is raw model output: the cast merge must
 # never carry it in unverified (All The Weyrs of Pern shipped 26 such items

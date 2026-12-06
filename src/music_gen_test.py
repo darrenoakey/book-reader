@@ -327,6 +327,8 @@ def test_derive_playback_wav_fails_closed_on_overlong_silent_vocals(
 def test_derive_playback_wav_falls_back_to_transcribe_when_demucs_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
+
     import numpy as np
 
     sr = 24000

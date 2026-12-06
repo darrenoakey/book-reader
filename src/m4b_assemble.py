@@ -397,6 +397,10 @@ def _is_duplicate_structural_opening(text: str, chapter_name: str) -> bool:
         return False
     if norm_text == norm_chapter:
         return True
+    compact_text = re.sub(r"[^a-z0-9]", "", norm_text)
+    compact_chapter = re.sub(r"[^a-z0-9]", "", norm_chapter)
+    if compact_text and compact_text == compact_chapter:
+        return True
     chapter_struct = _parse_structural_heading(norm_chapter)
     if chapter_struct is None:
         return False
@@ -548,10 +552,46 @@ def _announce_needs_binding(identity: dict, receipt: dict) -> bool:
     return "synthesis_text" in identity or "synthesis_text" in receipt
 
 
+# ##################################################################
+# chapter display name
+# recover properly spaced heading text when a chapter filename slug collapsed spaces
+def _format_heading_display(heading: str) -> str:
+    tokens = []
+    for token in heading.split():
+        if token.isupper() and all(ch in _ROMAN_VALUES for ch in token) and _parse_heading_number(token) is not None:
+            tokens.append(token)
+        elif token.isupper():
+            tokens.append(token.title())
+        else:
+            tokens.append(token)
+    return " ".join(tokens)
+
+
+def chapter_display_name(chapter_file: Path) -> str:
+    fallback = chapter_file.stem.split("-", 1)[-1].replace("_", " ").title()
+    chapter_text = chapter_file.parent.parent / "chapters" / f"{chapter_file.stem}.txt"
+    if not chapter_text.is_file():
+        return fallback
+    try:
+        first_line = next(
+            (line.strip() for line in chapter_text.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()),
+            "",
+        )
+    except OSError:
+        return fallback
+    if not first_line:
+        return fallback
+    compact_fallback = re.sub(r"[^a-z0-9]", "", fallback.casefold())
+    compact_first = re.sub(r"[^a-z0-9]", "", first_line.casefold())
+    if compact_fallback and compact_first == compact_fallback and len(first_line.split()) > len(fallback.split()):
+        return _format_heading_display(first_line)
+    return fallback
+
+
 def _announcement_plan(title: str, chapter_files: list[Path], pronunciation: Pronunciation) -> dict[Path, dict]:
     plan = {}
     for chapter in chapter_files:
-        chapter_name = chapter.stem.split("-", 1)[-1].replace("_", " ").title()
+        chapter_name = chapter_display_name(chapter)
         if chapter_name.lower() != "intro":
             plan[chapter.with_suffix(".announce.wav")] = _announce_identity(
                 _announcement_text(title, chapter_name, chapter), pronunciation,
@@ -854,7 +894,7 @@ def assemble_m4b(
         chapter_info = []
         current_time = 0.0
         for chapter_file in chapter_files:
-            chapter_name = chapter_file.stem.split("-", 1)[-1].replace("_", " ").title()
+            chapter_name = chapter_display_name(chapter_file)
             announce_path = audio_dir / f"{chapter_file.stem}.announce.wav"
             chapter_start = current_time
             announced = chime_path.exists() and announce_path.exists()

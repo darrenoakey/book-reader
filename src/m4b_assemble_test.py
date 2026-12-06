@@ -330,7 +330,7 @@ def test_generate_all_announcements_replaces_stale_short_announcement(
             create_test_audio(Path(job["output_path"]), 0.9)
 
     monkeypatch.setattr(tts_engine, "voices_ready", lambda _d: True)
-    monkeypatch.setattr(tts_engine, "engine_name", lambda: "test-tts")
+    monkeypatch.setattr(tts_engine, "engine_name", lambda *_args: "test-tts")
     monkeypatch.setattr(tts_engine, "synthesize_jobs", synth)
 
     generate_all_announcements(tmp_path, "Dragonsong", [chapter])
@@ -481,7 +481,7 @@ def test_assembled_synthetic_chapter_end_to_end(tmp_path: Path, monkeypatch: pyt
 
     monkeypatch.setattr(tts_engine, "voices_ready", lambda _d: True)
     monkeypatch.setattr(tts_engine, "speaker_set", lambda _d: {"narrator", "menolly"})
-    monkeypatch.setattr(tts_engine, "engine_name", lambda: "test-tts")
+    monkeypatch.setattr(tts_engine, "engine_name", lambda *_args: "test-tts")
     monkeypatch.setattr(tts_engine, "synthesize_jobs", synth_tts)
 
     # Synthesize both chapters via the real audio_synth pipeline.
@@ -538,3 +538,44 @@ def test_assembled_synthetic_chapter_end_to_end(tmp_path: Path, monkeypatch: pyt
     report = verify_audiobook(m4b_path, manifest_path, title="Synthetic Book", author="Test Author", cover=cover_path)
     for check_name in ("m4b_readable", "m4b_bytes_bound", "decode_clean", "duration_parity", "chapter_count_parity", "chapter_order_parity"):
         assert report.checks[check_name]["ok"], f"{check_name}: {report.checks[check_name]}"
+
+
+def test_chapter_display_name_recovers_collapsed_part_slug_and_trims_both_openings(tmp_path):
+    from src.m4b_assemble import chapter_display_name, duplicate_opening_trim_seconds
+
+    chapters_dir = tmp_path / "chapters"
+    audio_dir = tmp_path / "audio"
+    chapters_dir.mkdir()
+    audio_dir.mkdir()
+
+    (chapters_dir / "01-part_iweyr_search.txt").write_text(
+        "PART I Weyr Search\n\nLessa woke, cold.\n", encoding="utf-8",
+    )
+    (chapters_dir / "12-part_ivthe_cold_between.txt").write_text(
+        "PART IV The Cold Between\n\nF'lar stared.\n", encoding="utf-8",
+    )
+    wav = audio_dir / "01-part_iweyr_search.wav"
+    wav.write_bytes(b"RIFF")
+    wav12 = audio_dir / "12-part_ivthe_cold_between.wav"
+    wav12.write_bytes(b"RIFF")
+
+    name1 = chapter_display_name(wav)
+    name12 = chapter_display_name(wav12)
+    assert name1 == "Part I Weyr Search"
+    assert name12 == "Part IV The Cold Between"
+
+    timeline = audio_dir / "01-part_iweyr_search.timeline.json"
+    timeline.write_text(
+        json.dumps(
+            {
+                "chapter": "01-part_iweyr_search",
+                "lines": [
+                    {"index": 0, "speaker": "narrator", "text": "Part Iweyr Search", "start": 0.0, "end": 1.75},
+                    {"index": 1, "speaker": "narrator", "text": "PART I Weyr Search\n\n", "start": 1.75, "end": 3.5},
+                    {"index": 2, "speaker": "narrator", "text": "Lessa woke, cold.", "start": 3.5, "end": 8.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert duplicate_opening_trim_seconds(wav, name1, chapter_duration=8.0) == pytest.approx(3.5)

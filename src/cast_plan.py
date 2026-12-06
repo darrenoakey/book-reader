@@ -298,7 +298,7 @@ For EVERY character decide:
 - "accent": the accent they speak with NOW, e.g. "American English", "British English (South London)", "Italian-accented English". Use importer context first, then bio, then setting cues. "unknown" only if no evidence exists.
 - "vocal_size": light | medium | rich | unknown — perceived vocal size/depth (a large heavyset man is usually rich; a small frail elder light).
 - "distinct_from": list of other character ids whose voices must sound clearly different from this one (same gender/accent peers first).
-- "evidence": list {{"fact": "...", "source": "metadata|bio|setting|inferred"}} — every profile fact above must appear here with the best source you have. Race/ethnicity may be recorded as evidence ONLY; it must never determine gender, pitch, accent, or vocal_size.
+- "evidence": concise list of AT MOST 6 key facts {{"fact": "...", "source": "metadata|bio|setting|inferred"}} (each fact under 120 chars) supporting gender, age, accent, vocal_size, and upbringing; do NOT copy the whole bio. Race/ethnicity may be recorded as evidence ONLY; it must never determine gender, pitch, accent, or vocal_size.
 
 COHORTS — accent coherence (formative speech communities, not current residence):
 - Group characters who canonically share a FORMATIVE speech community into cohorts — same upbringing, same childhood place, same origin culture: {{"id": "...", "kind": "upbringing|place|household", "members": [ids], "accent": "...", "basis": "why"}}.
@@ -540,7 +540,7 @@ For EVERY character in this section decide:
 - "vocal_size": light | medium | rich | unknown — perceived vocal size/depth (a large heavyset man is usually rich; a small frail elder light).
 - "distinct_from": list of other character ids in THIS SECTION whose voices must sound clearly different from this one (same gender/accent peers first).
 - "origin_hint": a short normalized label for the character's FORMATIVE speech community (where they grew up / were raised), e.g. "half-circle sea hold", "fort weyr", "southern continent"; "unknown" only if no evidence exists. This label is used to assemble accent cohorts across sections, so reuse the SAME wording for characters who share an upbringing.
-- "evidence": list {{"fact": "...", "source": "metadata|bio|setting|inferred"}} — every profile fact above must appear here with the best source you have. Race/ethnicity may be recorded as evidence ONLY; it must never determine gender, pitch, accent, or vocal_size.
+- "evidence": concise list of AT MOST 6 key facts {{"fact": "...", "source": "metadata|bio|setting|inferred"}} (each fact under 120 chars) supporting gender, age, accent, vocal_size, and upbringing; do NOT copy the whole bio. Race/ethnicity may be recorded as evidence ONLY; it must never determine gender, pitch, accent, or vocal_size.
 
 Rules:
 - Use ONLY the evidence given. Missing evidence = "unknown", never a guess. Do NOT infer any demographic from a character's NAME or from race/ethnicity.
@@ -723,6 +723,43 @@ async def build_cast_plan_sectioned(
                             except ValueError as error:
                                 pair_error = error
                                 print(f"  cast plan pair-section attempt {attempt} invalid: {error}")
+                        if pair_normalized is None and len(pair) > 1:
+                            print(
+                                f"  cast plan pair-section failed after {SECTION_MAX_ATTEMPTS} attempts ({pair_error}); "
+                                f"splitting {len(pair)} -> singles"
+                            )
+                            for single in pair:
+                                single_rows = [single]
+                                single_prompt = _section_prompt(single_rows, story_context, relations_text)
+                                single_known = {single["id"]}
+                                single_normalized = None
+                                single_error: ValueError | None = None
+                                for attempt in range(1, SECTION_MAX_ATTEMPTS + 1):
+                                    raw_text = (
+                                        await ask(
+                                            single_prompt,
+                                            temperature=0.2,
+                                            max_tokens=section_max_tokens(1),
+                                            root=cache_root,
+                                            timeout=request_timeout,
+                                        )
+                                    ).strip()
+                                    try:
+                                        raw = parse_plan(raw_text)
+                                        single_normalized = normalize_plan(raw, single_known, single_rows)
+                                        break
+                                    except ValueError as error:
+                                        single_error = error
+                                        print(f"  cast plan single-section attempt {attempt} invalid: {error}")
+                                if single_normalized is None:
+                                    raise ValueError(
+                                        f"cast plan single-section failed after {SECTION_MAX_ATTEMPTS} attempts: {single_error}"
+                                    )
+                                for char_id, entry in single_normalized["characters"].items():
+                                    raw_entry = raw.get("characters", {}).get(char_id, {}) if isinstance(raw.get("characters"), dict) else {}
+                                    entry["origin_hint"] = str(raw_entry.get("origin_hint") or "").strip()[:120]
+                                section_plans.append(single_normalized["characters"])
+                            continue
                         if pair_normalized is None:
                             raise ValueError(
                                 f"cast plan pair-section failed after {SECTION_MAX_ATTEMPTS} attempts: {pair_error}"

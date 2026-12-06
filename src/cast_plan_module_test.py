@@ -454,3 +454,85 @@ def test_validated_description_fills_a_missing_age_cue_after_repair(monkeypatch)
     monkeypatch.setattr(voice_description, "query_sonnet", lambda p, c=None: answer(p, c))
     with pytest.raises(ValueError, match="contradicts the cast plan"):
         asyncio.run(voice_description._validated_description("ista", "prompt", plan, None))
+
+
+# ##################################################################
+# sectioned cast plan: truncated pair splits deterministically to singles
+# Real loopback HTTP server simulates a truncated JSON reply on multi-character
+# prompts (>1 character) and valid JSON on single-character prompts; verifies
+# strict identity reconstruction with zero external network contact.
+def test_sectioned_cast_plan_splits_truncated_pair_to_singles(tmp_path: Path) -> None:
+    import asyncio
+    import http.server
+    import json
+    import re
+    import threading
+
+    from src import llm
+    from src.cast_plan import _section_prompt, build_cast_plan_sectioned
+    from src.casting_llm import cast_router_scope
+
+    seen_sizes: list[int] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+            prompt = body["messages"][-1]["content"]
+            ids = re.findall(r"^### ([a-z0-9_]+) \(name:", prompt, flags=re.MULTILINE)
+            seen_sizes.append(len(ids))
+            if len(ids) > 1:
+                content = '{"characters": {"' + ids[0] + '": {"gender": "female", "evidence": [{"fact": "trunc'
+            else:
+                cid = ids[0]
+                content = json.dumps({
+                    "characters": {
+                        cid: {
+                            "gender": "female" if cid in ("a", "c") else "male",
+                            "age_band": "adult",
+                            "approx_age": "30s",
+                            "accent": "American English",
+                            "vocal_size": "medium",
+                            "distinct_from": [],
+                            "origin_hint": "harbor town",
+                            "evidence": [{"fact": f"{cid} grew up in harbor town", "source": "bio"}],
+                        }
+                    }
+                })
+            reply = json.dumps({"message": {"content": content}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        backend = llm.Backend(f"http://{host}:{port}", "127.0.0.1", "loopback-cast", "ollama", 8192, False)
+        config = llm.RouterConfig(backend, backend, 1)
+        characters = {
+            cid: {"name": cid.upper(), "bio": f"{cid.upper()} is an adult from harbor town."}
+            for cid in ("a", "b", "c", "d")
+        }
+        prompt_text = _section_prompt(
+            [{"id": "a", "name": "A", "bio": "adult", "context": "", "profile": {}, "evidence": [], "stated_voice": []}],
+            "",
+            "",
+        )
+        assert "AT MOST 6" in prompt_text
+        with cast_router_scope(config):
+            plan = asyncio.run(
+                build_cast_plan_sectioned(tmp_path, characters, {}, {}, "", "", None, 10.0)
+            )
+        assert set(plan["characters"]) == {"a", "b", "c", "d"}
+        # 4-char section fails 3x -> two 2-char halves each fail 3x -> 4 singles succeed
+        assert seen_sizes.count(1) == 4
+        assert any(s > 1 for s in seen_sizes)
+        assert plan["cohorts"] and set(plan["cohorts"][0]["members"]) == {"a", "b", "c", "d"}
+    finally:
+        server.shutdown()
+        server.server_close()

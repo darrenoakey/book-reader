@@ -345,10 +345,47 @@ def test_effective_lexicon_parent_cycle_fails_closed() -> None:
 
 # ##################################################################
 # ensure lexicon
+# ##################################################################
+# pinned lexicon recording
+# The idempotence test proves first-write and zero regenerations, not model
+# quality (live drafting stays covered by the uncached ensure_lexicon tests
+# above). Its provider answer is therefore a pinned, non-private synthetic
+# recording in an exact-keyed cache fixture, seeded under the running
+# router identity so no GPU call is ever made on any machine.
+def _pinned_lexicon_cache(tmp_path: Path) -> Path:
+    from src.casting_llm import ENTRY_VERSION, _key, router_identity
+    from src.pronunciation import build_prompt
+
+    names = ["Menolly", "T'gellan"]
+    response = json.dumps(
+        {"respellings": {"Menolly": "MEH-nol-lee", "T'gellan": "teh-GEL-an"}}
+    )
+    cache = tmp_path / "pinned-recordings"
+    cache.mkdir()
+    key = _key(build_prompt(names), 0.2, 4096)
+    (cache / f"{key}.json").write_text(
+        json.dumps(
+            {
+                "version": ENTRY_VERSION,
+                "fixture": "pinned-synthetic",
+                "router": router_identity(),
+                "routes_used": ["pinned-synthetic-fixture"],
+                "request": {"prompt": build_prompt(names), "temperature": 0.2, "max_tokens": 4096},
+                "response": response,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return cache
+
+
 def test_ensure_lexicon_is_idempotent_and_never_regenerates(tmp_path: Path) -> None:
     project = tmp_path / "production"
     write_characters(project, {"menolly": "Menolly", "t_gellan": "T'gellan"})
-    entries = ensure_lexicon(project, cache_root=RECORDINGS)
+    recordings = _pinned_lexicon_cache(tmp_path)
+    entries = ensure_lexicon(project, cache_root=recordings)
+    assert entries == {"Menolly": "MEH-nol-lee", "T'gellan": "teh-GEL-an"}
     assert set(entries) == {"Menolly", "T'gellan"}
     assert all(entries.values())
     path = project / LEXICON_FILE
@@ -357,7 +394,7 @@ def test_ensure_lexicon_is_idempotent_and_never_regenerates(tmp_path: Path) -> N
     document = json.loads(path.read_text(encoding="utf-8"))
     document["entries"]["Menolly"] = "hand-edited"
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
-    again = ensure_lexicon(project, cache_root=RECORDINGS)
+    again = ensure_lexicon(project, cache_root=recordings)
     assert again["Menolly"] == "hand-edited"
     assert path.read_bytes() != first_bytes
 

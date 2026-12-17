@@ -17,6 +17,7 @@ from src.data_recovery import (
 )
 from src.media_tools import ffmpeg
 from src.pronunciation import Pronunciation, resolve_pronunciation
+from src.render_headroom import require_render_headroom
 
 SAMPLE_RATE = 24000
 PROTECTED_NARRATION_VERSION = 1
@@ -176,6 +177,7 @@ def _legacy_narration_current(script: Path, timeline: dict, pronunciation: Pronu
 def synthesize_chapter(
     script_path: Path, audio_dir: Path, voices_dir: Path, speaker_set: set[str], ledger: RecoveryLedger | None = None
 ) -> Path:
+    require_render_headroom(audio_dir.parent, [script_path])
     pronunciation = resolve_pronunciation(audio_dir.parent)
     chapter_wav = audio_dir / f"{script_path.stem}.wav"
     if _chapter_cache_current(chapter_wav, pronunciation.digest, allow_missing_timeline=True,
@@ -749,6 +751,9 @@ def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Pat
         if _chapter_cache_current(chapter_wav, pronunciation.digest, script=script_path, pronunciation=pronunciation):
             created.append(chapter_wav)
             continue
+        # Between chapters: re-measure live free space so a render stops
+        # safely at a chapter boundary if another writer consumed the volume.
+        require_render_headroom(output_dir, [script_path])
         try:
             chapter_wav, line_paths, jobs, line_meta = plan_chapter(
                 script_path, audio_dir, voices_dir, speaker_set, ledger, pronunciation=pronunciation
@@ -763,6 +768,11 @@ def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Pat
         plans.append((script_path, chapter_wav, line_paths, line_meta))
         all_jobs.extend(jobs)
 
+    # Before the first line is written (and on every resume, which plans
+    # only the unfinished chapters): the volume must be healthy and hold
+    # measured headroom for everything still to be written.
+    require_render_headroom(output_dir, [script_path for script_path, *_ in plans])
+
     # Phase 2: hand every pending line job to the selected TTS engine. Each
     # lexicon-bound job carries its own provenance (display_text, text,
     # speaker, lexicon_digest) and the engine binds its sidecar AT THE WRITE
@@ -775,7 +785,8 @@ def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Pat
 
     # Phase 3: concatenate each chapter from its (now complete) line wavs and
     # write the per-line timing manifest the movie storyboard aligns to.
-    for _, chapter_wav, line_paths, line_meta in plans:
+    for script_path, chapter_wav, line_paths, line_meta in plans:
+        require_render_headroom(output_dir, [script_path])
         _publish_chapter(chapter_wav, line_paths, line_meta, pronunciation.digest)
         created.append(chapter_wav)
     return created

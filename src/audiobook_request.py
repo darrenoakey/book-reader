@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +56,11 @@ WAIT_SECONDS = 60
 PARENT_OUTAGE_SECONDS = 30 * 60
 SHARE_RETRY_SECONDS = 1.0
 TERMINAL = ("delivered", "published", "failed")
+PREPARED_NAME = "prepared_ahead.json"
+# what a sequel's text preparation reads from its parent, and the parent steps
+# after which those files are final and the parent no longer needs the LLM host
+PARENT_CAST_FILES = ("characters.json", "voices.json")
+PARENT_TEXT_STEPS = ("characters", "voices_desc", "voices_clone", "scripts")
 MILESTONES = ("extract", "characters", "voices_desc", "voices_clone", "scripts", "audio", "m4b")
 
 
@@ -711,19 +717,12 @@ def _work(config: dict[str, Path], job: dict, config_path: Path | None = None) -
         return save_job(config, job, state="delivered", receipt=str(publication / RECEIPT_NAME), error=None)
     parent_project = None
     if job.get("series_parent_job"):
-        parent_project = _await_series_parent(config, job)
-    if sha256_file(source) != job["source_sha256"]:
-        raise ValueError(f"{source} changed since it was requested")
-    bind_request(project, source, job["source_sha256"], parent_project)
-    _record_narrator_choice(project, job)
-    _record_attribution_mode(project, job, config_path)
-    if parent_project is not None:
-        from src.series_voices import set_series_parent
-        from src.tts_engine import engine_name
-
-        if engine_name() != "breeze":
-            raise ValueError("series voice reuse requires the breeze TTS engine")
-        set_series_parent(project, parent_project)
+        ahead = prepare_ahead_enabled(config_path)
+        parent_project = _await_series_parent(
+            config, job, prepare=(lambda parent: _prepare_ahead(config, job, parent, config_path)) if ahead else None
+        )
+        _require_prepared_cast(project, parent_project)
+    _bind_production(project, source, job, parent_project, config_path)
     if pipeline_pid(project) is not None:
         job = save_job(config, job, state="adopting_existing_render")
         _await_project_unlocked(project)
@@ -818,7 +817,100 @@ def pipeline_pid(project: Path) -> int | None:
     return pid if live_pid(pid) else None
 
 
-def _await_series_parent(config: dict[str, Path], job: dict) -> Path:
+def _bind_production(
+    project: Path, source: Path, job: dict, parent_project: Path | None, config_path: Path | None
+) -> None:
+    if sha256_file(source) != job["source_sha256"]:
+        raise ValueError(f"{source} changed since it was requested")
+    bind_request(project, source, job["source_sha256"], parent_project)
+    if not (project / PREPARED_NAME).is_file():
+        # preparation already described the narrator from the recorded choice
+        _record_narrator_choice(project, job)
+    _record_attribution_mode(project, job, config_path)
+    if parent_project is not None:
+        from src.series_voices import set_series_parent
+        from src.tts_engine import engine_name
+
+        if engine_name() != "breeze":
+            raise ValueError("series voice reuse requires the breeze TTS engine")
+        set_series_parent(project, parent_project)
+
+
+# ##################################################################
+# prepare ahead
+# While a series parent narrates on the speech host, its sequel's text work
+# (extraction, cast, voice descriptions, scripts) runs on the LLM host. Off
+# unless [audiobook] prepare_ahead = true. Synthesis, publication and delivery
+# order are unchanged: the sequel still waits for its parent to publish.
+def prepare_ahead_enabled(config_path: Path | None = None) -> bool:
+    with (config_path or CONFIG_PATH).open("rb") as stream:
+        value = tomllib.load(stream).get("audiobook", {}).get("prepare_ahead", False)
+    if not isinstance(value, bool):
+        raise TypeError("[audiobook] prepare_ahead must be true or false")
+    return value
+
+
+def _parent_cast(parent_project: Path) -> dict[str, str]:
+    return {name: sha256_file(parent_project / name) for name in PARENT_CAST_FILES}
+
+
+def _require_prepared_cast(project: Path, parent_project: Path) -> None:
+    path = project / PREPARED_NAME
+    if path.is_file() and read_json(path)["parent_cast"] != _parent_cast(parent_project):
+        raise ValueError(
+            f"{parent_project.name} changed its cast after {project.name} was prepared from it; "
+            f"archive {project.name}'s text artifacts and {PREPARED_NAME} to prepare it again"
+        )
+
+
+def _prepare_ahead(config: dict[str, Path], job: dict, parent: dict, config_path: Path | None) -> bool:
+    """Prepare this job's text if its parent is past its own; True once settled.
+
+    One book at a time holds the slot. A failure is recorded and left for the
+    normal run, which repeats only unfinished work and raises for real.
+    """
+    from src.pipeline import prepare_audiobook
+    from src.state import is_step_complete
+
+    parent_project = Path(parent["project"]).resolve()
+    if parent.get("state") != "producing" or not all(is_step_complete(parent_project, s) for s in PARENT_TEXT_STEPS):
+        return False
+    slot = locks_dir(config) / ".prepare-ahead.lock"
+    slot.parent.mkdir(parents=True, exist_ok=True)
+    with slot.open("ab") as guard:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        project, source = Path(job["project"]), Path(job["source"])
+        if pipeline_pid(project) is not None:
+            return False
+        record = {"parent": str(parent_project), "parent_cast": _parent_cast(parent_project), "started": now()}
+        try:
+            _require_prepared_cast(project, parent_project)
+            _bind_production(project, source, job, parent_project, config_path)
+            write_json(project / PREPARED_NAME, record)
+            prepare_audiobook(
+                source,
+                project,
+                display_author=job["author"],
+                series_required_characters=job.get("series_required_characters"),
+            )
+        except (Exception, SystemExit) as error:  # noqa: BLE001 - recorded; the normal run raises it
+            print(f"prepare ahead stopped: {type(error).__name__}: {error}", flush=True)
+            if (project / PREPARED_NAME).is_file():
+                write_json(
+                    project / PREPARED_NAME,
+                    {**read_json(project / PREPARED_NAME), "error": f"{type(error).__name__}: {error}", "stopped": now()},
+                )
+            return True
+        write_json(project / PREPARED_NAME, {**record, "finished": now()})
+    return True
+
+
+def _await_series_parent(
+    config: dict[str, Path], job: dict, prepare: Callable[[dict], bool] | None = None
+) -> Path:
     # this wait spans the parent's whole render (many hours), so a share outage
     # (missing record, timeout, host down) longer than load_job's short retry
     # must not kill it; the record is polled until a continuous outage outlasts
@@ -843,6 +935,9 @@ def _await_series_parent(config: dict[str, Path], job: dict) -> Path:
                 job = save_job(config, job, state="waiting_for_series_parent")
             except OSError:
                 pass  # a status write can wait for the share; the next poll retries it
+        if prepare is not None and prepare(parent):
+            prepare = None
+            continue
         time.sleep(WAIT_SECONDS)
 
 

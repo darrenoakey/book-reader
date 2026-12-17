@@ -271,3 +271,182 @@ def test_write_line_wav_refuses_truncated_payload(tmp_path: Path) -> None:
     assert not (tmp_path / "line.wav").exists()
     assert not (tmp_path / "line.json").exists()
     assert not (tmp_path / "line.wav.partial").exists()
+
+
+# ##################################################################
+# test lexicon edits re-synthesize only the lines that speak them
+# the whole-lexicon digest is provenance, not identity: an unrelated entry, or a
+# change in how the digest is computed, must not discard finished speech
+def test_lexicon_change_keeps_lines_with_identical_synthesis_text(tmp_path) -> None:
+    import json as _json
+
+    from src.audio_synth import plan_chapter, write_line_wav
+
+    class _P:
+        sampwidth = 2
+        nchannels = 1
+        framerate = 24000
+
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    script = tmp_path / "01-test.jsonl"
+    script.write_text('{"narrator": "Menolly sang."}\n{"narrator": "The weyr slept."}\n', encoding="utf-8")
+
+    def lexicon(entries: dict) -> None:
+        (tmp_path / "pronunciation.json").write_text(
+            _json.dumps({"format": "pronunciation-lexicon-v1", "entries": entries}), encoding="utf-8"
+        )
+
+    def plan():
+        return plan_chapter(script, audio_dir, tmp_path / "voices", {"narrator"})
+
+    lexicon({"Menolly": "MEH-nol-lee"})
+    _, paths, jobs, _ = plan()
+    assert len(jobs) == 2
+    for job in jobs:
+        write_line_wav(job["output_path"], b"\x01\x00" * 2000, _P, job)
+    audio = [path.read_bytes() for path in paths]
+
+    # an unrelated entry, then a digest computed differently by another release
+    lexicon({"Menolly": "MEH-nol-lee", "Robinton": "ROB-in-ton"})
+    assert plan()[2] == []
+    for path in paths:
+        sidecar = path.with_suffix(".json")
+        sidecar.write_text(_json.dumps({**_json.loads(sidecar.read_text()), "lexicon_digest": "f" * 64}))
+    assert plan()[2] == []
+    assert [path.read_bytes() for path in paths] == audio
+
+    # a respelling that is spoken invalidates exactly its own line
+    lexicon({"Menolly": "meh-NOH-lee"})
+    assert [job["output_path"] for job in plan()[2]] == [paths[0]]
+    # and a revoked or foreign sidecar is still never trusted
+    paths[1].with_suffix(".json").write_text("{}")
+    assert [job["output_path"] for job in plan()[2]] == paths
+
+
+# ##################################################################
+# test crash mid-chapter
+# a run that dies part way through the second chapter resumes with only the
+# unfinished lines, and its chapters are byte-identical to an unbroken run
+def test_crash_resume_redoes_nothing_and_matches_an_unbroken_run(tmp_path, monkeypatch) -> None:
+    import hashlib
+    import json as _json
+
+    from src import audio_synth, tts_engine
+    from src.voice_assets_test import prepared_project_at
+
+    class _P:
+        sampwidth = 2
+        nchannels = 1
+        framerate = 24000
+
+    spoken: list[str] = []
+    budget = {"left": 10**6}
+
+    def engine(jobs, _output_dir) -> None:
+        for job in jobs:
+            if not budget["left"]:
+                raise ConnectionError("Host is down")
+            budget["left"] -= 1
+            spoken.append(job["text"])
+            tone = hashlib.sha256(job["text"].encode()).digest() * 100
+            audio_synth.write_line_wav(job["output_path"], tone, _P, job)
+
+    monkeypatch.setattr(tts_engine, "synthesize_jobs", engine)
+
+    def build(name: str) -> Path:
+        project = tmp_path / name
+        project.mkdir()
+        prepared_project_at(project)
+        (project / "script").mkdir(exist_ok=True)
+        for chapter in (1, 2):
+            lines = [_json.dumps({"a": f"Chapter {chapter} line {n} about Menolly."}) for n in range(5)]
+            (project / "script" / f"0{chapter}-c.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (project / "pronunciation.json").write_text(
+            _json.dumps({"format": "pronunciation-lexicon-v1", "entries": {"Menolly": "MEH-nol-lee"}}), encoding="utf-8"
+        )
+        return project
+
+    unbroken = audio_synth.synthesize_all_chapters(build("unbroken"))
+    assert len(spoken) == 10
+    spoken.clear()
+    broken = build("broken")
+    budget["left"] = 7
+    with pytest.raises(ConnectionError):
+        audio_synth.synthesize_all_chapters(broken)
+    budget["left"] = 10**6
+    resumed = audio_synth.synthesize_all_chapters(broken)
+    assert len(spoken) == 10 and len(set(spoken)) == 10
+    assert [p.read_bytes() for p in resumed] == [p.read_bytes() for p in unbroken]
+    audio_synth.synthesize_all_chapters(broken)
+    assert len(spoken) == 10
+
+
+# ##################################################################
+# test one-name correction
+# chapter 1 speaks one name, chapter 2 another, chapter 3 none. Correcting one
+# name, or a parent's edit to a name this book pins, leaves the rest untouched
+def test_one_name_correction_rebuilds_only_the_chapter_that_speaks_it(tmp_path, monkeypatch) -> None:
+    import json as _json
+
+    from src import audio_synth, tts_engine
+    from src.series_voices import set_series_parent
+    from src.voice_assets_test import prepared_project_at
+
+    class _P:
+        sampwidth = 2
+        nchannels = 1
+        framerate = 24000
+
+    spoken: list[str] = []
+
+    def engine(jobs, _output_dir) -> None:
+        for job in jobs:
+            spoken.append(job["text"])
+            audio_synth.write_line_wav(job["output_path"], job["text"].encode().ljust(4000, b"\0"), _P, job)
+
+    monkeypatch.setattr(tts_engine, "synthesize_jobs", engine)
+
+    def lexicon(project: Path, entries: dict) -> None:
+        (project / "pronunciation.json").write_text(
+            _json.dumps({"format": "pronunciation-lexicon-v1", "entries": entries}), encoding="utf-8"
+        )
+
+    parent, book = tmp_path / "parent", tmp_path / "book"
+    for project in (parent, book):
+        project.mkdir()
+        prepared_project_at(project)
+    (parent / "breeze_voices.json").exists() or (parent / "breeze_voices.json").write_text("{}")
+    set_series_parent(book, parent)
+    lexicon(parent, {"Qevrin": "KEV-rin", "Talsa": "TAL-sah"})
+    lexicon(book, {"Qevrin": "KEV-rin"})  # pinned by this book; Talsa stays inherited
+    (book / "script").mkdir(exist_ok=True)
+    for chapter, name in enumerate(("Qevrin", "Talsa", "Nobody"), 1):
+        lines = [_json.dumps({"a": f"{name} spoke."}), _json.dumps({"a": f"Plain line {chapter}."})]
+        (book / "script" / f"0{chapter}-c.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def run() -> list[tuple[int, bytes]]:
+        spoken.clear()
+        return [(wav.stat().st_ino, wav.read_bytes()) for wav in sorted(audio_synth.synthesize_all_chapters(book))]
+
+    first = run()
+    assert len(spoken) == 6
+    lexicon(parent, {"Qevrin": "parent-edit", "Talsa": "TAL-sah", "Unused": "UN-yoozd"})
+    assert run() == first and spoken == []
+    lexicon(book, {"Qevrin": "KEV-rin", "Talsa": "tal-SAY"})
+    corrected = run()
+    assert spoken == ["tal-SAY spoke."]
+    assert corrected[0] == first[0] and corrected[2] == first[2] and corrected[1][1] != first[1][1]
+    assert audio_synth.pronunciation_cache_current(book)
+    # a newly covered name reaches a chapter that had no entries before
+    lexicon(book, {"Qevrin": "KEV-rin", "Talsa": "tal-SAY", "Nobody": "NOH-bod-ee"})
+    assert run()[:2] == corrected[:2] and spoken == ["NOH-bod-ee spoke."]
+
+
+def test_chapter_with_a_song_is_never_carried_over(tmp_path) -> None:
+    from src.audio_synth import spoken_lexicon
+    from src.pronunciation import resolve_pronunciation
+
+    script = tmp_path / "01-c.jsonl"
+    script.write_text('{"a": "Plain."}\n{"a": {"song": {"lyrics": "La", "title": "T", "song_id": "s"}}}\n')
+    assert spoken_lexicon(script, resolve_pronunciation(tmp_path)) is None

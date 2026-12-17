@@ -206,3 +206,23 @@ def test_run_pipeline_refuses_when_locked(finished_project, capsys: pytest.Captu
     assert lock.read_text() == str(os.getpid())
     assert "[Step" not in capsys.readouterr().out
     assert not (output_dir / "timings.jsonl").exists()
+
+
+# ##################################################################
+# test prepare audiobook
+# the text half stops before any speech engine work, leaves no speech marker for
+# the full run to skip, and releases the project lock
+def test_prepare_audiobook_stops_before_speech(finished_project, capsys: pytest.CaptureFixture[str], monkeypatch) -> None:
+    from src import pipeline
+
+    epub_path, output_dir = finished_project
+    monkeypatch.setattr(pipeline.tts_engine, "prepare_voices", lambda *_: pytest.fail("used the speech engine"))
+    monkeypatch.setattr(pipeline, "synthesize_all_chapters", lambda *_: pytest.fail("synthesized"))
+    state = output_dir / "state.jsonl"
+    speech = ("voices_clone", "audio", "m4b")
+    kept = [line for line in state.read_text().splitlines() if json.loads(line)["step"] not in speech]
+    state.write_text("\n".join(kept) + "\n")
+    pipeline.prepare_audiobook(epub_path, output_dir)
+    assert not any(pipeline.is_step_complete(output_dir, step) for step in speech)
+    assert not (output_dir / ".pipeline.lock").exists()
+    assert "Synthesize audio" not in capsys.readouterr().out

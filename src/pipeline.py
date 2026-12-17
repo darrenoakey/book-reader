@@ -197,6 +197,7 @@ def run_audiobook_pipeline(
     output_dir: Path,
     display_author: str | None = None,
     series_required_characters: list[str] | None = None,
+    prepare_only: bool = False,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     lock = acquire_lock(output_dir)
@@ -209,9 +210,24 @@ def run_audiobook_pipeline(
             audiobook_only=True,
             display_author=display_author,
             series_required_characters=series_required_characters,
+            prepare_only=prepare_only,
         )
     finally:
         release_lock(lock)
+
+
+# ##################################################################
+# prepare audiobook
+# the text-only half of run_audiobook_pipeline (extract, characters, voice
+# descriptions, scripts): same project lock, LLM route and completion markers,
+# so the later full run skips it. It never touches a speech engine.
+def prepare_audiobook(
+    source: Path,
+    output_dir: Path,
+    display_author: str | None = None,
+    series_required_characters: list[str] | None = None,
+) -> None:
+    run_audiobook_pipeline(source, output_dir, display_author, series_required_characters, prepare_only=True)
 
 
 # ##################################################################
@@ -236,6 +252,7 @@ def _run_pipeline_locked(
     audiobook_only: bool = False,
     display_author: str | None = None,
     series_required_characters: list[str] | None = None,
+    prepare_only: bool = False,
 ) -> Path:
     print(f"{Fore.CYAN}Book Reader Pipeline{Style.RESET_ALL}")
     print(f"  Input: {epub_path}")
@@ -296,7 +313,9 @@ def _run_pipeline_locked(
     if imported is not None:
         verify_cast_frozen(output_dir, imported)
     print_step(4, f"Prepare character voices ({tts_engine.engine_name()})")
-    if is_step_complete(output_dir, "voices_clone"):
+    if prepare_only:
+        print_skip("Left for the full run: voice clips need the speech engine")
+    elif is_step_complete(output_dir, "voices_clone"):
         if not tts_engine.voices_ready(output_dir):
             raise ValueError(f"completed voice preparation has missing assets in {output_dir}; explicitly recast")
         print_skip("Voices already prepared")
@@ -318,6 +337,8 @@ def _run_pipeline_locked(
             scripts = generate_scripts_sync(output_dir)
         print_done(f"Generated {len(scripts)} script files")
         mark_step_complete(output_dir, "scripts")
+    if prepare_only:
+        return output_dir
     print_step(6, "Synthesize audio with voice cloning")
     from src.voice_assets import require_audio_binding
 

@@ -692,3 +692,146 @@ def test_existing_job_cannot_gain_beamer_eligibility() -> None:
         assert first["status"] == "accepted"
         with pytest.raises(ValueError, match="cannot be added to an existing production"):
             req.request("Test Book", "Test Author", start=False, config_path=config, beamer_eligible=True)
+
+
+# ##################################################################
+# prepare ahead: a sequel's text work overlaps its parent's narration
+def ahead_pair(root: Path, monkeypatch, *, parent_steps=req.PARENT_TEXT_STEPS, enabled=True):
+    from src import tts_engine
+    from src.state import mark_step_complete
+
+    monkeypatch.setattr(tts_engine, "engine_name", lambda: "breeze")
+    monkeypatch.setattr(req, "WAIT_SECONDS", 0.01)
+    config = make_config(root)
+    if enabled:
+        config.write_text(config.read_text() + "prepare_ahead = true\n")
+    make_epub(root / "library" / "Anne McCaffrey - Dragonsong.epub", "Dragonsong", "McCaffrey Anne")
+    make_epub(root / "library" / "Anne McCaffrey - Dragonsinger.epub", "Dragonsinger", "McCaffrey Anne")
+    settings = req.settings(config)
+    parent = req.request("Dragonsong", "Anne McCaffrey", start=False, config_path=config)["job"]
+    child = req.request("Dragonsinger", "Anne McCaffrey", "Dragonsong", start=False, config_path=config)["job"]
+    parent = req.save_job(settings, parent, state="producing")
+    project = Path(parent["project"])
+    project.mkdir(parents=True, exist_ok=True)
+    for name in ("characters.json", "voices.json", "breeze_voices.json"):
+        (project / name).write_text("{}", encoding="utf-8")
+    for step in parent_steps:
+        mark_step_complete(project, step)
+    return config, settings, parent, child
+
+
+def publish_parent(settings, parent) -> None:
+    req.save_job(settings, parent, state="delivered", published={"m4b": "x"}, probe={"ok": True})
+
+
+def test_sequel_text_is_prepared_while_parent_narrates_but_waits_to_render(tmp_path, monkeypatch) -> None:
+    from src import pipeline
+
+    config, settings, parent, child = ahead_pair(tmp_path, monkeypatch)
+    events = []
+
+    def prepare(source, project, **_):
+        assert req.load_job(settings, parent["job_id"])["state"] == "producing"  # genuine overlap
+        events.append("prepare")
+        publish_parent(settings, parent)
+
+    def render(source, project, **_):
+        assert req.load_job(settings, parent["job_id"])["state"] == "delivered"  # order preserved
+        events.append("render")
+        raise RuntimeError("stop after the order is proven")
+
+    monkeypatch.setattr(pipeline, "prepare_audiobook", prepare)
+    monkeypatch.setattr(pipeline, "run_audiobook_pipeline", render)
+    for _ in range(2):  # the second worker is a restart: preparation is not repeated once the parent is done
+        with pytest.raises(RuntimeError, match="order is proven"):
+            req._work(settings, req.load_job(settings, child["job_id"]), config)
+    assert events == ["prepare", "render", "render"]
+    record = req.read_json(Path(child["project"]) / req.PREPARED_NAME)
+    assert record["finished"] and "error" not in record
+
+
+@pytest.mark.parametrize("steps", [(), ("characters",), ("characters", "voices_desc", "voices_clone")])
+def test_sequel_is_not_prepared_before_parent_text_is_final(tmp_path, monkeypatch, steps) -> None:
+    config, settings, parent, child = ahead_pair(tmp_path, monkeypatch, parent_steps=steps)
+    assert req._prepare_ahead(settings, child, parent, config) is False
+    assert not (Path(child["project"]) / req.PREPARED_NAME).exists()
+
+
+def test_only_one_book_is_prepared_at_a_time(tmp_path, monkeypatch) -> None:
+    import fcntl
+
+    config, settings, parent, child = ahead_pair(tmp_path, monkeypatch)
+    slot = req.locks_dir(settings) / ".prepare-ahead.lock"
+    slot.parent.mkdir(parents=True, exist_ok=True)
+    with slot.open("ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert req._prepare_ahead(settings, child, parent, config) is False
+
+
+def test_prepare_ahead_is_off_by_default_and_strictly_boolean(tmp_path, monkeypatch) -> None:
+    from src import pipeline
+
+    config, settings, parent, child = ahead_pair(tmp_path, monkeypatch, enabled=False)
+    assert req.prepare_ahead_enabled(config) is False
+    monkeypatch.setattr(pipeline, "prepare_audiobook", lambda *a, **k: pytest.fail("prepared while disabled"))
+    monkeypatch.setattr(pipeline, "run_audiobook_pipeline", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("rendered")))
+    publish_parent(settings, parent)
+    with pytest.raises(RuntimeError, match="rendered"):
+        req._work(settings, child, config)
+    config.write_text(config.read_text() + 'prepare_ahead = "yes"\n')
+    with pytest.raises(TypeError, match="true or false"):
+        req.prepare_ahead_enabled(config)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("LLM host is down"), SystemExit("pipeline already running")])
+def test_failed_preparation_is_recorded_and_never_kills_the_waiting_worker(tmp_path, monkeypatch, failure) -> None:
+    from src import pipeline
+
+    config, settings, parent, child = ahead_pair(tmp_path, monkeypatch)
+
+    def prepare(*_, **__):
+        publish_parent(settings, parent)
+        raise failure
+
+    monkeypatch.setattr(pipeline, "prepare_audiobook", prepare)
+    monkeypatch.setattr(pipeline, "run_audiobook_pipeline", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("rendered")))
+    with pytest.raises(RuntimeError, match="rendered"):
+        req._work(settings, child, config)
+    assert str(failure) in req.read_json(Path(child["project"]) / req.PREPARED_NAME)["error"]
+
+
+def test_parent_recast_after_preparation_fails_closed(tmp_path, monkeypatch) -> None:
+    from src import pipeline
+
+    config, settings, parent, child = ahead_pair(tmp_path, monkeypatch)
+
+    def prepare(*_, **__):
+        (Path(parent["project"]) / "voices.json").write_text('{"menolly": {}}')
+        publish_parent(settings, parent)
+
+    monkeypatch.setattr(pipeline, "prepare_audiobook", prepare)
+    monkeypatch.setattr(pipeline, "run_audiobook_pipeline", lambda *a, **k: pytest.fail("rendered a stale cast"))
+    with pytest.raises(ValueError, match="changed its cast"):
+        req._work(settings, child, config)
+
+
+def test_sequel_evidence_in_the_shared_bio_never_changes_the_parents_casting(tmp_path) -> None:
+    from src.series_bio import record_book, stated_voice_map
+    from src.series_voices import set_series_parent
+
+    parent, child = tmp_path / "book-1", tmp_path / "book-2"
+    parent.mkdir()
+    for name in ("voices.json", "breeze_voices.json"):
+        (parent / name).write_text("{}")
+    set_series_parent(child, parent)
+
+    def cast(quote: str) -> dict:
+        return {"menolly": {"name": "Menolly", "voice_evidence": [{"chapter": "01-one", "quote": quote, "kind": "speaking_voice"}]}}
+
+    record_book(parent, cast("a soft voice"))
+    silent = {"menolly": {"name": "Menolly"}}
+    before = stated_voice_map(parent, cast("a soft voice")), stated_voice_map(parent, silent)
+    assert before[0]["menolly"][0]["quote"] == "a soft voice"
+    record_book(child, cast("a harsh voice"))
+    assert stated_voice_map(child, silent)["menolly"][0]["quote"] == "a harsh voice"
+    assert (stated_voice_map(parent, cast("a soft voice")), stated_voice_map(parent, silent)) == before

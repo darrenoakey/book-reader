@@ -16,7 +16,12 @@ from src.data_recovery import (
     is_data_error,
 )
 from src.media_tools import ffmpeg
-from src.pronunciation import Pronunciation, resolve_pronunciation
+from src.pronunciation import (
+    MATCH_VERSION,
+    RENDER_VERSION,
+    Pronunciation,
+    resolve_pronunciation,
+)
 from src.render_headroom import require_render_headroom
 
 SAMPLE_RATE = 24000
@@ -73,7 +78,9 @@ def wav_duration(path: Path) -> float:
 # per-chapter manifest mapping every spoken line to its absolute start/end
 # second within the concatenated chapter wav — the movie storyboard aligns
 # scene boundaries to these line times.
-def write_timeline(chapter_wav: Path, line_meta: list[dict], lex_digest: str | None = None) -> Path:
+def write_timeline(
+    chapter_wav: Path, line_meta: list[dict], lex_digest: str | None = None, spoken: str | None = None
+) -> Path:
     timeline_path = chapter_wav.with_suffix(".timeline.json")
     entries = []
     cursor = 0.0
@@ -93,6 +100,8 @@ def write_timeline(chapter_wav: Path, line_meta: list[dict], lex_digest: str | N
     if lex_digest is not None:
         document["lexicon_digest"] = lex_digest
         document["raw_audio_sha256"] = _sha256_file(chapter_wav)
+        if spoken is not None:
+            document["spoken_lexicon_sha256"] = spoken
     if any(meta.get("protected_narration") for meta in line_meta):
         document["protected_narration_version"] = PROTECTED_NARRATION_VERSION
     partial = timeline_path.with_suffix(".json.partial")
@@ -174,12 +183,56 @@ def _legacy_narration_current(script: Path, timeline: dict, pronunciation: Pronu
         for line in lines
     )
 
+
+# ##################################################################
+# spoken lexicon fingerprint
+# the replacements this chapter's script actually speaks, in order. Entries it
+# never speaks are absent, so correcting one name leaves every other chapter's
+# fingerprint alone. None when a chapter holds a song: its narration fallback
+# splits lyrics separately, so that chapter is simply rebuilt from cached lines.
+def spoken_lexicon(script: Path, pronunciation: Pronunciation) -> str | None:
+    digest = hashlib.sha256(f"{MATCH_VERSION}\0{RENDER_VERSION}\0".encode())
+    with script.open(encoding="utf-8") as handle:
+        for raw in handle:
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue  # Same quarantine as plan_chapter.
+            for text in entry.values() if isinstance(entry, dict) else ():
+                if isinstance(text, dict):
+                    return None
+                if isinstance(text, str):
+                    used = [[text[start:end], said] for start, end, said in pronunciation.replacements(text)]
+                    digest.update(json.dumps(used).encode())
+    return digest.hexdigest()
+
+
+def _carry_unaffected_chapter(chapter_wav: Path, script: Path, pronunciation: Pronunciation) -> None:
+    """Re-stamp a finished chapter whose spoken entries did not change; its audio is untouched."""
+    timeline = chapter_wav.with_suffix(".timeline.json")
+    if not pronunciation.digest or not chapter_wav.is_file() or chapter_wav.with_suffix(".timeline.pending").exists():
+        return
+    try:
+        bound = json.loads(timeline.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(bound, dict) or bound.get("lexicon_digest", "") in ("", pronunciation.digest):
+        return
+    spoken = bound.get("spoken_lexicon_sha256")
+    if not spoken or spoken != spoken_lexicon(script, pronunciation):
+        return
+    partial = timeline.with_suffix(".json.partial")
+    partial.write_text(json.dumps({**bound, "lexicon_digest": pronunciation.digest}, indent=2), encoding="utf-8")
+    partial.replace(timeline)
+
+
 def synthesize_chapter(
     script_path: Path, audio_dir: Path, voices_dir: Path, speaker_set: set[str], ledger: RecoveryLedger | None = None
 ) -> Path:
     require_render_headroom(audio_dir.parent, [script_path])
     pronunciation = resolve_pronunciation(audio_dir.parent)
     chapter_wav = audio_dir / f"{script_path.stem}.wav"
+    _carry_unaffected_chapter(chapter_wav, script_path, pronunciation)
     if _chapter_cache_current(chapter_wav, pronunciation.digest, allow_missing_timeline=True,
                               script=script_path, pronunciation=pronunciation):
         return chapter_wav
@@ -187,7 +240,9 @@ def synthesize_chapter(
         script_path, audio_dir, voices_dir, speaker_set, ledger, pronunciation=pronunciation
     )
     _synthesize_pending(jobs, audio_dir.parent)
-    _publish_chapter(chapter_wav, line_paths, line_meta, pronunciation.digest)
+    _publish_chapter(
+        chapter_wav, line_paths, line_meta, pronunciation.digest, spoken_lexicon(script_path, pronunciation)
+    )
     return chapter_wav
 
 
@@ -211,7 +266,9 @@ def _chapter_cache_current(
     )
 
 
-def _publish_chapter(chapter_wav: Path, lines: list[Path], line_meta: list[dict], digest: str) -> None:
+def _publish_chapter(
+    chapter_wav: Path, lines: list[Path], line_meta: list[dict], digest: str, spoken: str | None = None
+) -> None:
     # Keep the previous WAV until ffmpeg has succeeded. The marker makes an
     # interruption between the two file replacements an untrusted cache hit.
     pending = chapter_wav.with_suffix(".timeline.pending")
@@ -230,7 +287,7 @@ def _publish_chapter(chapter_wav: Path, lines: list[Path], line_meta: list[dict]
         concat_wavs(lines, partial)
         pending.touch()
         partial.replace(chapter_wav)
-        write_timeline(chapter_wav, line_meta, digest if bound else None)
+        write_timeline(chapter_wav, line_meta, digest if bound else None, spoken)
         pending.unlink()
 
 
@@ -629,10 +686,12 @@ def _write_song_line_sidecar(line_path: Path, sid: str, derived_version: int, pl
 # ##################################################################
 # line cache identity
 # With a lexicon present, a line wav is only a cache hit when its sidecar
-# binds the exact synthesis inputs: original text, respelled text, speaker and
-# the lexicon content digest. Any edit to a respelling (or the text/speaker)
-# invalidates the cached wav before it can be reused; the job then re-synthesizes
-# and the sidecar is rewritten with the new identity.
+# binds the exact synthesis inputs: original text, respelled text and speaker.
+# The respelled text is the only way a lexicon reaches the engine, so editing a
+# respelling invalidates exactly the lines that speak it. The whole-lexicon
+# digest is recorded for provenance but is NOT compared: comparing it once threw
+# away all 9,409 unchanged lines of a finished book (25 hours of synthesis) when
+# only the digest's own layout changed.
 def line_job_cached(job: dict) -> bool:
     line_path = job["output_path"]
     lex_digest = job.get("lexicon_digest", "")
@@ -654,7 +713,6 @@ def line_job_cached(job: dict) -> bool:
         and bound.get("display_text") == job["display_text"]
         and bound.get("synthesis_text") == job["text"]
         and bound.get("speaker") == job["speaker"]
-        and bound.get("lexicon_digest") == lex_digest
         and bound.get("narrated_song_id") == job.get("narrated_song_id")
         and (not song_fallback or bound.get("wav_sha256") == _sha256_file(line_path))
     )
@@ -748,6 +806,7 @@ def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Pat
     created: list[Path] = []
     for script_path in script_files:
         chapter_wav = audio_dir / f"{script_path.stem}.wav"
+        _carry_unaffected_chapter(chapter_wav, script_path, pronunciation)
         if _chapter_cache_current(chapter_wav, pronunciation.digest, script=script_path, pronunciation=pronunciation):
             created.append(chapter_wav)
             continue
@@ -787,6 +846,8 @@ def synthesize_all_chapters(output_dir: Path, max_chapters: int = 0) -> list[Pat
     # write the per-line timing manifest the movie storyboard aligns to.
     for script_path, chapter_wav, line_paths, line_meta in plans:
         require_render_headroom(output_dir, [script_path])
-        _publish_chapter(chapter_wav, line_paths, line_meta, pronunciation.digest)
+        _publish_chapter(
+            chapter_wav, line_paths, line_meta, pronunciation.digest, spoken_lexicon(script_path, pronunciation)
+        )
         created.append(chapter_wav)
     return created

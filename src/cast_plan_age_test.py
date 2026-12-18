@@ -15,6 +15,7 @@ import pytest
 
 from src import age_constraints, relationships
 from src.cast_plan import (
+    AGE_REPAIR_MAX_ATTEMPTS,
     PLAN_NAME,
     build_cast_plan,
     enforce_age_coherence,
@@ -197,6 +198,46 @@ def test_live_repair_derives_when_model_cannot_answer_in_range(monkeypatch) -> N
     monkeypatch.setattr("src.cast_plan.ask", answer)
     verdict = asyncio.run(enforce_age_coherence(plan, None))
     assert verdict["status"] == "repaired"
+    [repair] = verdict["repairs"]
+    assert repair["derived_from_evidence"] is True
+    assert validate_plan(plan) == []
+
+
+def test_live_repair_treats_truncated_answer_as_a_spent_attempt(monkeypatch) -> None:
+    # the Weyrs run died here: the model spent its whole 1024-token budget on a reasoning
+    # trace, so the JSON answer was unterminated and parse_plan raised out of the whole
+    # pipeline. A malformed answer is retryable exactly like an out-of-range one.
+    plan = _plan("80", "older")
+    calls = {"n": 0}
+    truncated = '{"characters": {"wren_mother": {"age_band": "older", "approx_age": "about 7'
+
+    async def answer(prompt: str, **kwargs) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return truncated
+        return json.dumps({"characters": {"wren_mother": {"age_band": "middle_aged", "approx_age": "45"}}})
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    verdict = asyncio.run(enforce_age_coherence(plan, None))
+    assert verdict["status"] == "repaired"
+    assert calls["n"] == 2, f"a truncated answer must spend one attempt and be re-asked, got {calls['n']} calls"
+    assert plan["characters"]["wren_mother"]["approx_age"] == "45"
+
+
+def test_live_repair_derives_when_every_answer_is_truncated(monkeypatch) -> None:
+    # bounded: persistent truncation must not crash, and must not loop — it falls through to
+    # the evidence-derived repair after the same attempt budget as out-of-range answers
+    plan = _plan("80", "older")
+    calls = {"n": 0}
+
+    async def answer(prompt: str, **kwargs) -> str:
+        calls["n"] += 1
+        return '{"characters": {'
+
+    monkeypatch.setattr("src.cast_plan.ask", answer)
+    verdict = asyncio.run(enforce_age_coherence(plan, None))
+    assert verdict["status"] == "repaired"
+    assert calls["n"] == AGE_REPAIR_MAX_ATTEMPTS, calls
     [repair] = verdict["repairs"]
     assert repair["derived_from_evidence"] is True
     assert validate_plan(plan) == []

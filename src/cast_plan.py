@@ -1258,7 +1258,16 @@ async def enforce_age_coherence(plan: dict, cache_root: Path | str | None = None
                         root=cache_root,
                         response_schema=AGE_REPAIR_SCHEMA,
                     )).strip()
-                    answer = parse_plan(answer_text)
+                    # a truncated answer (the budget spent on a reasoning trace, so the
+                    # JSON never closed) is a retryable malformed answer, not a crash: it
+                    # consumes the same bounded attempt an out-of-range answer does.
+                    try:
+                        answer = parse_plan(answer_text)
+                    except ValueError as error:
+                        print(
+                            f"  cast plan age repair {target} attempt {attempt} invalid: {error}"
+                        )
+                        continue
                     row = answer.get("characters", {}).get(target) if isinstance(answer.get("characters"), dict) else None
                     if isinstance(row, dict) and not _age_answer_in_range(row, feasible.get(target)):
                         print(

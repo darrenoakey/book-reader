@@ -239,11 +239,28 @@ def merge_character_info(all_chars: list[dict], ledger: RecoveryLedger | None = 
                     merged[char_id]["bio"] += " " + voice
                 if look and look not in merged[char_id].get("look", ""):
                     merged[char_id]["look"] = (merged[char_id].get("look", "") + " " + look).strip()
-            if info.get("voice_evidence"):
-                merged[char_id]["voice_evidence"] = voice_evidence.merge(
-                    merged[char_id].get("voice_evidence"), info["voice_evidence"]
-                )
+            # Per-character "voice_evidence" in a chapter result is raw model
+            # output, exactly like the top-level list: it must never enter the
+            # cast unverified (it carries no chapter/kind provenance and can
+            # use aspects the gate rejects). It is collected separately by
+            # _raw_voice_items and only survives via attach_voice_evidence.
     return merged
+
+
+# ##################################################################
+# raw voice items
+# every voice-evidence proposal of one chapter result, wherever the model
+# nested it: the prompted top-level list plus any per-character lists
+def _raw_voice_items(result: dict) -> list:
+    items: list = []
+    if isinstance(result.get("voice_evidence"), list):
+        items.extend(result["voice_evidence"])
+    entries = result.get("characters")
+    if isinstance(entries, dict):
+        for info in entries.values():
+            if isinstance(info, dict) and isinstance(info.get("voice_evidence"), list):
+                items.extend(info["voice_evidence"])
+    return items
 
 
 # ##################################################################
@@ -591,7 +608,7 @@ async def analyze_characters(
     attach_voice_evidence(
         output_dir,
         merged,
-        [(path, result.get("voice_evidence")) for (_, path), result in zip(targets, results) if result is not None],
+        [(path, _raw_voice_items(result)) for (_, path), result in zip(targets, results) if result is not None],
         established_cast(output_dir),
     )
     # Persist the pre-dedup cast BEFORE any merge decision: dedup is a model

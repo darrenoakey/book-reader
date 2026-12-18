@@ -3,8 +3,10 @@ from pathlib import Path
 
 from src.character_analysis import (
     MAX_DEDUP_GROUP,
+    _raw_voice_items,
     analyze_characters_sync,
     apply_dedup_groups,
+    attach_voice_evidence,
     merge_character_info,
     parse_json_response,
 )
@@ -34,6 +36,43 @@ def test_merge_character_info() -> None:
     assert "mary" in merged
     assert "A tall man." in merged["john"]["bio"]
     assert "He likes coffee." in merged["john"]["bio"]
+
+
+# ##################################################################
+# per-character voice evidence is raw model output: the cast merge must
+# never carry it in unverified (All The Weyrs of Pern shipped 26 such items
+# with no chapter/kind provenance into characters.json, and the series
+# biography recorder then failed closed on the whole book)
+def test_merge_character_info_never_carries_unverified_voice_evidence() -> None:
+    raw = {"character_id": "aivas", "aspect": "tone", "quote": "spoken levelly", "fact": "level tone"}
+    chapters = [{"characters": {"aivas": {"name": "Aivas", "details": "A machine.", "voice_evidence": [raw]}}}]
+    merged = merge_character_info(chapters)
+    assert "voice_evidence" not in merged["aivas"]
+
+
+# ##################################################################
+# the same per-character items are still collected as proposals and only
+# survive through the verifier, stamped with book/chapter/kind provenance
+def test_per_character_voice_evidence_survives_only_via_verifier() -> None:
+    text = "Corvin Ashby stepped in. His voice was a gravelly bass that filled the room."
+    good = {"character_id": "corvin_ashby", "aspect": "quality", "quote": "His voice was a gravelly bass", "fact": "gravelly bass"}
+    bad_aspect = {"character_id": "corvin_ashby", "aspect": "tone", "quote": "His voice was a gravelly bass", "fact": "tone"}
+    result = {"characters": {"corvin_ashby": {"name": "Corvin Ashby", "voice_evidence": [good, bad_aspect]}}}
+    assert _raw_voice_items(result) == [good, bad_aspect]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_dir = Path(tmpdir) / "Some_Book"
+        chapters_dir = output_dir / "chapters"
+        chapters_dir.mkdir(parents=True)
+        chapter = chapters_dir / "01-one.txt"
+        chapter.write_text(text)
+        characters = {"corvin_ashby": {"name": "Corvin Ashby", "bio": "", "look": ""}}
+        attach_voice_evidence(output_dir, characters, [(chapter, _raw_voice_items(result))])
+        kept = characters["corvin_ashby"]["voice_evidence"]
+        assert len(kept) == 1
+        assert kept[0]["book"] == "Some_Book"
+        assert kept[0]["chapter"] == "01-one"
+        assert kept[0]["kind"] == "speaking_voice"
+        assert kept[0]["aspect"] == "quality"
 
 
 # ##################################################################

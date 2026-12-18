@@ -117,6 +117,38 @@ def test_prepare_reuses_finished_voices() -> None:
 
 
 # ##################################################################
+# test design instructions deep tier
+# a pitch-ceilinged profile gets verbatim attempts, then the calm
+# low-register fallback, then a bounded deep low-register tier with fresh
+# seeds; unbounded profiles keep the exact description on every attempt
+def test_design_instructions_deep_low_register_tier() -> None:
+    from src.breeze_voices import (
+        DEEP_DESIGN_ATTEMPTS,
+        DEEP_LOW_REGISTER_CUE,
+        LOW_REGISTER_CUE,
+        MAX_DESIGN_ATTEMPTS,
+        VERBATIM_DESIGN_ATTEMPTS,
+        design_instructions,
+        design_seed,
+    )
+
+    desc = "Male, middle-aged. Rich, resonant voice with confident projection."
+    profile = {"gender": "male", "age_band": "middle_aged", "vocal_size": "rich"}
+    plan = design_instructions(desc, profile)
+    assert plan[:VERBATIM_DESIGN_ATTEMPTS] == [desc] * VERBATIM_DESIGN_ATTEMPTS
+    calm = plan[VERBATIM_DESIGN_ATTEMPTS:MAX_DESIGN_ATTEMPTS]
+    assert calm and all(LOW_REGISTER_CUE in step for step in calm)
+    deep = plan[MAX_DESIGN_ATTEMPTS:]
+    assert len(deep) == DEEP_DESIGN_ATTEMPTS
+    assert all(DEEP_LOW_REGISTER_CUE in step for step in deep)
+    # every attempt is a distinct (instruction, seed) pair, so a resume
+    # after the old six attempts generates genuinely new candidates
+    pairs = {(step, design_seed(1000, i)) for i, step in enumerate(plan)}
+    assert len(pairs) == len(plan)
+    assert design_instructions(desc, None) == [desc] * MAX_DESIGN_ATTEMPTS
+
+
+# ##################################################################
 # test prepare active only skips unrelated missing voices
 # an `only` filter never synthesizes or lists a described voice outside the active set
 def test_prepare_only_skips_non_active_missing_voice() -> None:

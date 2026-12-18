@@ -45,6 +45,14 @@ SEED_STRIDE = 7919
 # pitch-ceilinged (adult male) profile is redesigned from that calmed, low-cued
 # instruction. Other profiles keep their exact description on every attempt.
 LOW_REGISTER_CUE = "Speaking voice low-pitched, in the chest register."
+# Final tier for a pitch-ceilinged profile whose calmed attempts still land
+# just above the ceiling (measured: 171, 165, 164, 161 Hz against 160 Hz):
+# a stronger low-register cue with fresh seeds. The ceiling itself is
+# unchanged — a clip is still only ever accepted by pitch_violations.
+DEEP_LOW_REGISTER_CUE = (
+    "Speaking voice very low-pitched, deep in the chest register, relaxed, soft and unhurried."
+)
+DEEP_DESIGN_ATTEMPTS = 4
 
 
 def design_instructions(description: str, profile: dict | None) -> list[str]:
@@ -56,7 +64,12 @@ def design_instructions(description: str, profile: dict | None) -> list[str]:
         return [description] * MAX_DESIGN_ATTEMPTS
     calmed = (strip_loud_delivery(description) or description).strip()
     fallback = f"{calmed} {LOW_REGISTER_CUE}"
-    return [description] * VERBATIM_DESIGN_ATTEMPTS + [fallback] * (MAX_DESIGN_ATTEMPTS - VERBATIM_DESIGN_ATTEMPTS)
+    deep = f"{calmed} {DEEP_LOW_REGISTER_CUE}"
+    return (
+        [description] * VERBATIM_DESIGN_ATTEMPTS
+        + [fallback] * (MAX_DESIGN_ATTEMPTS - VERBATIM_DESIGN_ATTEMPTS)
+        + [deep] * DEEP_DESIGN_ATTEMPTS
+    )
 
 
 # ##################################################################
@@ -99,12 +112,18 @@ def _design_checked(
             ref_wav.parent.mkdir(parents=True, exist_ok=True)
             candidate.replace(ref_wav)
             return measured, instruction
-        variant = "" if instruction == description else " (calm low-register fallback)"
+        if instruction == description:
+            variant = ""
+        elif DEEP_LOW_REGISTER_CUE in instruction:
+            variant = " (deep low-register fallback)"
+        else:
+            variant = " (calm low-register fallback)"
         rejected.append(f"attempt {attempt + 1}{variant}: {'; '.join(problems)}")
         print(f"    {char_id}: rejected designed clip{variant} ({'; '.join(problems)})")
     ref_wav.unlink(missing_ok=True)
+    instructions = design_instructions(description, profile)
     raise ValueError(
-        f"breeze voice design for {char_id} never matched its profile after {MAX_DESIGN_ATTEMPTS} attempts: "
+        f"breeze voice design for {char_id} never matched its profile after {len(instructions)} attempts: "
         + " | ".join(rejected)
     )
 

@@ -198,12 +198,12 @@ def test_design_retry_tries_a_new_seed_after_a_rejected_clip(tmp_path: Path) -> 
 
 
 def test_design_fails_closed_when_every_seed_contradicts_profile(tmp_path: Path) -> None:
-    from src.breeze_voices import MAX_DESIGN_ATTEMPTS, design_instructions
+    from src.breeze_voices import design_instructions
 
     project = unprepared_project(tmp_path / "book")
     for attempt, instruction in enumerate(design_instructions(MALE_DESCRIPTION, RICH_MALE)):
         attempt_clip(project, attempt, 200.0 + attempt * 5, instruction)
-    with pytest.raises(ValueError, match=f"never matched its profile after {MAX_DESIGN_ATTEMPTS} attempts"):
+    with pytest.raises(ValueError, match=f"never matched its profile after {len(design_instructions(MALE_DESCRIPTION, RICH_MALE))} attempts"):
         prepare_breeze_voices(project)
     assert not (project / "voices" / "groghe.wav").exists()
     assert not (project / "breeze_voices.json").exists()
@@ -211,6 +211,7 @@ def test_design_fails_closed_when_every_seed_contradicts_profile(tmp_path: Path)
 
 def test_design_instructions_fall_back_to_calm_low_register_for_adult_males() -> None:
     from src.breeze_voices import (
+        DEEP_LOW_REGISTER_CUE,
         LOW_REGISTER_CUE,
         MAX_DESIGN_ATTEMPTS,
         VERBATIM_DESIGN_ATTEMPTS,
@@ -222,13 +223,15 @@ def test_design_instructions_fall_back_to_calm_low_register_for_adult_males() ->
     assert not loud_delivery_terms(calm)
     assert "rich low baritone" in calm and "British English" in calm and "Gruff yet hearty" in calm
     plan = design_instructions(LOUD_DESCRIPTION, RICH_MALE)
-    assert len(plan) == MAX_DESIGN_ATTEMPTS
+    assert len(plan) > MAX_DESIGN_ATTEMPTS
     assert plan[:VERBATIM_DESIGN_ATTEMPTS] == [LOUD_DESCRIPTION] * VERBATIM_DESIGN_ATTEMPTS
-    assert set(plan[VERBATIM_DESIGN_ATTEMPTS:]) == {f"{calm} {LOW_REGISTER_CUE}"}
+    assert set(plan[VERBATIM_DESIGN_ATTEMPTS:MAX_DESIGN_ATTEMPTS]) == {f"{calm} {LOW_REGISTER_CUE}"}
+    assert all(DEEP_LOW_REGISTER_CUE in step for step in plan[MAX_DESIGN_ATTEMPTS:])
     # a calm description still gets the low-register cue: calm wording alone measured too high
     quiet = design_instructions(MALE_DESCRIPTION, RICH_MALE)
     assert quiet[:VERBATIM_DESIGN_ATTEMPTS] == [MALE_DESCRIPTION] * VERBATIM_DESIGN_ATTEMPTS
-    assert set(quiet[VERBATIM_DESIGN_ATTEMPTS:]) == {f"{MALE_DESCRIPTION} {LOW_REGISTER_CUE}"}
+    assert set(quiet[VERBATIM_DESIGN_ATTEMPTS:MAX_DESIGN_ATTEMPTS]) == {f"{MALE_DESCRIPTION} {LOW_REGISTER_CUE}"}
+    assert all(DEEP_LOW_REGISTER_CUE in step for step in quiet[MAX_DESIGN_ATTEMPTS:])
     teen = {"gender": "male", "age_band": "teen", "vocal_size": "light"}
     assert design_instructions(LOUD_DESCRIPTION, teen) == [LOUD_DESCRIPTION] * MAX_DESIGN_ATTEMPTS
     assert design_instructions(LOUD_DESCRIPTION, ADULT_FEMALE) == [LOUD_DESCRIPTION] * MAX_DESIGN_ATTEMPTS

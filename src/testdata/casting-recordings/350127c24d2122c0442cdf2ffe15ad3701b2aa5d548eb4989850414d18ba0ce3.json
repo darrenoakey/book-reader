@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "router": {
+    "primary": {
+      "url": "http://10.0.0.42:11434",
+      "ping_host": "10.0.0.42",
+      "model": "qwen3.6:35b-a3b",
+      "style": "ollama",
+      "num_ctx": 32768,
+      "think": false,
+      "expected_identity": null
+    },
+    "backup": {
+      "url": "http://127.0.0.1:11434",
+      "ping_host": "127.0.0.1",
+      "model": "qwen3:8b",
+      "style": "ollama",
+      "num_ctx": 40960,
+      "think": false,
+      "expected_identity": "Darrens-MacBook-Pro"
+    }
+  },
+  "routes_used": [
+    "qwen3.6:35b-a3b"
+  ],
+  "request": {
+    "prompt": "You are designing a voice for an audiobook character. Output a concise (60-100 word) voice description suitable for TTS voice cloning.\n\nAudiobook character voice for TTS cloning.\n\nCAST PLAN CONSTRAINTS (authoritative — the description MUST match all of these;\nuse \"unknown\" fields as freedom, never invent a value for them):\nGender: male\nAge: adult\nAccent: unknown\nVocal size: rich\nMust sound clearly distinct from: mira_holt\nEstablished facts: stated in the text: His voice was a gravelly bass; Male gender based on role of ferryman's companion and independent travel context; Appears to be an adult based on the role of ferryman's companion and independent travel; Voice is a gravelly bass\nStated voice (from text): the book itself says how this character speaks; this outranks every inferred trait above:\n- “His voice was a gravelly bass” (Ferry_02, 01-chapter_1)\n\nCharacter id: corvin_ashby\nBio: Gravelly bass voice; male; appears to be an adult based on the role of ferryman's companion and independent travel.\n\nThis description designs ONE short SPOKEN reference clip for every line the character says. Describe ordinary conversation: gender, age, accent/dialect, pitch, timbre, pace, emotion and distinctive speaking traits. A singer, musician, harper, bard or poet speaks in a plain conversational speaking voice with natural spoken intonation; profession and performance are not speech delivery. Describe one consistent speaking manner, using positive wording. Be specific about acoustic qualities. State gender, age and accent explicitly when the cast plan gives them. Never derive pitch, accent or timbre from race or ethnicity.\n\nOutput the voice description text only. No JSON, no preamble.",
+    "temperature": 0.2,
+    "max_tokens": 4096
+  },
+  "response": "Male adult with a rich, gravelly bass voice. The tone is deep and resonant, characterized by a distinct roughness that adds weight to every utterance. Pace is steady and deliberate, avoiding rapid fluctuations to maintain the character's grounded presence. Emotion remains neutral yet authoritative, suitable for an independent traveler. Pitch sits low in the vocal range, providing a solid foundation for clear articulation. This distinctive timbre ensures immediate differentiation from other voices, offering a consistent, robust speaking manner ideal for audiobook narration without unnecessary embellishment or affectation."
+}

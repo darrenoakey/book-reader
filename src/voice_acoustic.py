@@ -2,7 +2,7 @@ import json
 import re
 from pathlib import Path
 
-from src.age_constraints import AGE_BAND_RANGES
+from src.age_constraints import AGE_BAND_RANGES, parse_age_text
 from src.casting_llm import ask_cached_async
 from src.voice_evidence import register_violations
 
@@ -63,6 +63,22 @@ _ACCENT_HINTS = {
 # returns the list of contradictions between a description and a plan profile
 def _mentions(text_lower: str, word: str) -> bool:
     return re.search(rf"\b{re.escape(word)}\b", text_lower) is not None
+
+
+# an accent named as a CONTRAST describes who the character is NOT: "her American
+# identity remains audible against French-accented counterparts" states June is
+# American. Such a sentence is dropped before the conflicting-accent scan so a
+# correct contrast clause never reads as a blend; a real blend ("speaks with a
+# French and American accent") carries no contrast marker and still fails closed.
+_CONTRAST_MARKER = re.compile(
+    r"\b(?:against|unlike|distinct from|distinguished from|different from|rather than|in contrast to|"
+    r"contrasted with|instead of|as opposed to|counterparts?|by comparison)\b",
+    re.IGNORECASE,
+)
+
+
+def _contrast_free(text: str) -> str:
+    return " ".join(s for s in re.split(r"(?<=[.!?])\s+", text) if not _CONTRAST_MARKER.search(s))
 
 
 # Opposite-gender word forms that are unambiguous on their own (word-boundary
@@ -195,6 +211,9 @@ def strip_loud_delivery(description: str) -> str:
 
 
 _DECADES = {"twenties": 20, "thirties": 30, "forties": 40, "fifties": 50, "sixties": 60, "seventies": 70, "eighties": 80, "nineties": 90}
+# one stated age RANGE: "late 30s to 40s", "mid 30s-40s", "fifties or sixties"
+_RANGE_END = r"(?:(?:early|mid(?:dle)?|late)\s+)?(?:\d{1,3}s?|" + "|".join(_DECADES) + r")"
+_STATED_RANGE = re.compile(r"\b" + _RANGE_END + r"\s*(?:-|–|to|or|through)\s*" + _RANGE_END + r"\b")
 
 
 def _age_number(token: str) -> int | None:
@@ -245,17 +264,36 @@ def description_violations(description: str, profile: dict) -> list[str]:
     age_band = _effective_age_band(profile)
     if age_band and age_band != "unknown":
         cues = _AGE_CUES.get(age_band, ())
-        numeric_ages = [int(value) for value in re.findall(r"\b(\d{1,3})[- ]years?[- ]old\b", text)]
+        ranges = AGE_BAND_RANGES
+        # a stated RANGE ("late 30s to 40s", "fifties or sixties") is ONE interval, read with the
+        # cast plan's own parser so a plan and its check share one truth. It belongs to the band
+        # its CENTRE falls in (a range that is mostly another band IS that other band), and its
+        # members are consumed, so the lower bound of a range never reads as a standalone
+        # contradictory age. Weyrs: plan middle_aged / approx "late 30s to 40s" — the description
+        # restated the plan's own age and the flat list saw only the 30.
+        range_free = text
+        range_ages: list[int] = []
+        for stated_range in re.findall(_STATED_RANGE, text):
+            interval = parse_age_text(stated_range)
+            if interval is None:
+                continue
+            lo, hi = interval
+            centre = (lo + hi) / 2
+            band_lo, band_hi = ranges.get(age_band, (0, -1))
+            # in band: a marker inside it; out of band: a point the band check will reject
+            range_ages.append(int(centre) if band_lo <= centre <= band_hi else hi)
+            range_free = range_free.replace(stated_range, " ")
+        numeric_ages = [int(value) for value in re.findall(r"\b(\d{1,3})[- ]years?[- ]old\b", range_free)]
         # a spelled-out age is an age too: "a nineteen-year-old woman"
         numeric_ages += [
-            value for value in (_age_number(word) for word in re.findall(_WORD_AGE, text)) if value is not None
+            value for value in (_age_number(word) for word in re.findall(_WORD_AGE, range_free)) if value is not None
         ]
         # decade words are ages too: "in her fifties or sixties" is checked against the band
         # (a middle-aged 50s-60s woman is not "elderly"; a middle-aged "seventies" still fails)
-        numeric_ages += [_DECADES[word] for word in re.findall(r"\b(" + "|".join(_DECADES) + r")\b", text)]
+        numeric_ages += [_DECADES[word] for word in re.findall(r"\b(" + "|".join(_DECADES) + r")\b", range_free)]
         # "in her early 20s" is an age too, not just "22 years old" or "twenties"
-        numeric_ages += [int(value) for value in re.findall(r"\b(?:age[d]?|about|around|early|mid|late)\s+(\d{1,3})s?\b", text)]
-        ranges = AGE_BAND_RANGES
+        numeric_ages += [int(value) for value in re.findall(r"\b(?:age[d]?|about|around|early|mid|late)\s+(\d{1,3})s?\b", range_free)]
+        numeric_ages += range_ages
         numeric_match = any(ranges[age_band][0] <= age <= ranges[age_band][1] for age in numeric_ages) if age_band in ranges else False
         # "a 22-year-old woman" states an age, not "an old woman": word cues never read inside one
         worded = re.sub(r"\byears?[- ]old\b", " years of age", text)
@@ -278,7 +316,7 @@ def description_violations(description: str, profile: dict) -> list[str]:
                 if not any(_mentions(text, h) for h in hints):
                     problems.append(f"description does not carry the '{accent}' accent")
                 for other, other_hints in _ACCENT_HINTS.items():
-                    if other != needle and any(re.search(rf"\b{re.escape(h)}(?:[- ]accented|(?: English)? accent)\b", text, re.IGNORECASE) for h in other_hints):
+                    if other != needle and any(re.search(rf"\b{re.escape(h)}(?:[- ]accented|(?: English)? accent)\b", _contrast_free(text), re.IGNORECASE) for h in other_hints):
                         problems.append(f"description specifies a conflicting {other} accent")
                 break
     # explicit textual speaking-voice evidence outranks everything inferred:

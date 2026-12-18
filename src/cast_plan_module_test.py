@@ -323,6 +323,53 @@ def test_decade_words_are_checked_as_ages_not_as_hard_elderly_cues() -> None:
     assert description_violations("An elderly man in his seventies.", older) == []
 
 
+def test_stated_age_range_is_one_interval_read_with_the_plan_parser() -> None:
+    from src.voice_acoustic import description_violations
+
+    # Weyrs killed a 97-voice run here: plan middle_aged / approx "late 30s to 40s". The
+    # description restated the plan's OWN age; the flat numeric list saw only the 30 (the
+    # bare "40s" half was never extracted) and rejected the plan's own words.
+    middle_aged = {"gender": "female", "age_band": "middle_aged", "accent": "unknown"}
+    for stated in ("late 30s to 40s", "mid 30s-40s", "late thirties to forties"):
+        assert description_violations(f"A middle-aged woman in her {stated}, stern.", middle_aged) == [], stated
+    older = {"gender": "male", "age_band": "older", "accent": "unknown"}
+    assert description_violations("An elderly man in his late 50s to 60s, warm.", older) == []
+    # the plan's own age restated verbatim is never a violation
+    profile = {**middle_aged, "approx_age": "late 30s to 40s"}
+    assert description_violations("A rich female voice, about late 30s to 40s.", profile) == []
+    # a range belongs to the band its CENTRE falls in: mostly-another-band IS that other band
+    assert any("numeric age" in p for p in description_violations("A middle-aged woman in her sixties to seventies.", middle_aged))
+    assert any("numeric age" in p for p in description_violations("A middle-aged woman in her late 70s to 80s.", middle_aged))
+    assert any("numeric age" in p for p in description_violations("An adult man in his fifties to sixties.", {"gender": "male", "age_band": "adult", "accent": "unknown"}))
+    assert any("numeric age" in p for p in description_violations("A teen girl in her early to mid 20s.", {"gender": "female", "age_band": "teen", "accent": "unknown"}))
+    # a single point age outside the band is unchanged: it still fails closed
+    assert any("numeric age" in p for p in description_violations("A 70-year-old woman, steady.", middle_aged))
+    assert any("numeric age" in p for p in description_violations("A middle-aged woman in her seventies.", middle_aged))
+
+
+def test_accent_named_as_a_contrast_is_not_a_conflicting_accent() -> None:
+    from src.voice_acoustic import description_violations
+
+    # the gate's kokoro test went live and failed on a CORRECT june description:
+    # "...ensures her American identity remains audible against French-accented
+    # counterparts" names the French locals only to contrast June with them.
+    june = {"gender": "female", "age_band": "adult", "accent": "American English (Midwestern)", "vocal_size": "medium"}
+    contrast = (
+        "June is a 41-year-old American woman with a distinct Midwestern accent. "
+        "This consistent, neutral delivery ensures her American identity remains audible "
+        "against French-accented counterparts, providing a reliable reference for cloning."
+    )
+    assert description_violations(contrast, june) == []
+    assert description_violations("June is a 41-year-old Midwestern American woman, unlike her Parisian-accented neighbours.", june) == []
+    # a real blend or a wrong accent still fails closed: no contrast marker names it
+    assert any("conflicting french accent" in p for p in description_violations("June is a 41-year-old American woman who speaks with a French accent.", june))
+    assert any("conflicting french accent" in p for p in description_violations("June is a 41-year-old American woman with French-accented English.", june))
+    assert any("conflicting british accent" in p for p in description_violations("June is a 41-year-old American woman with a British accent.", june))
+    british = {"gender": "male", "age_band": "adult", "accent": "British English", "vocal_size": "medium"}
+    assert any("conflicting american accent" in p for p in description_violations("A 41-year-old British man who slips into an American accent.", british))
+    assert description_violations("A 41-year-old British man with a clipped British English accent, unlike his American-accented cousin.", british) == []
+
+
 def test_cast_plan_output_budget_grows_with_the_cast() -> None:
     from src.cast_plan import plan_max_tokens
 

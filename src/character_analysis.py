@@ -394,6 +394,28 @@ Each group = same person. IDs not in any group stay as singles."""
 MAX_DEDUP_GROUP = 4  # a person may appear under a few spellings; more is a bad answer
 
 
+def _same_display_name(characters: dict, ids: list[str]) -> bool:
+    """True when every id in the group carries the SAME display name.
+
+    The size bound exists so a broad answer cannot swallow DISTINCT characters. It is
+    not evidence against a group whose members all share one display name: the
+    chapter analysis minted several ids for one person (Weyrs: "F'lar" arrived as
+    f_lar, f'lar, flar, fhar and f'lar_weyrleader — five ids, one name, one person),
+    and refusing that group sent five separately cloned voices for one character
+    into the render, where the pronunciation lexicon correctly failed closed.
+    A single shared display name IS the text evidence that these are one person;
+    anything less keeps the bound.
+    """
+    names = set()
+    for char_id in ids:
+        info = characters.get(char_id)
+        name = info.get("name") if isinstance(info, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            return False
+        names.add(name.strip())
+    return len(names) == 1
+
+
 # ##################################################################
 # apply dedup groups
 # merges only well-formed, unambiguous groups of known ids; malformed, unknown or overlapping groups are quarantined and never guessed at
@@ -432,7 +454,7 @@ def dedup_canonical_map(characters: dict, groups: list, ledger: RecoveryLedger |
             )
         if len(valid_ids) < 2:
             continue
-        if len(valid_ids) > MAX_DEDUP_GROUP:
+        if len(valid_ids) > MAX_DEDUP_GROUP and not _same_display_name(characters, valid_ids):
             _warn(
                 ledger,
                 f"dedup-group-{group_index}",

@@ -157,3 +157,39 @@ def test_plausible_dedup_group_still_merges() -> None:
 def test_group_bound_admits_only_small_same_person_groups() -> None:
     assert MAX_DEDUP_GROUP >= 2
     assert MAX_DEDUP_GROUP <= 6
+
+
+def test_large_group_sharing_one_display_name_is_one_person_and_merges() -> None:
+    # Weyrs: the chapter analysis minted five ids for "F'lar". The size bound refused the
+    # group, five separately cloned F'lar voices reached the render, and the pronunciation
+    # lexicon correctly failed closed on the collision. One shared display name is the
+    # text evidence that the group is one person, so the bound does not apply to it.
+    flar = ["f'lar", "f'lar_weyrleader", "f_lar", "fhar", "flar"]
+    assert len(flar) > MAX_DEDUP_GROUP
+    cast = {cid: {"name": "F'lar", "bio": f"{cid} speaks.", "look": ""} for cid in flar}
+    cast["lessa"] = {"name": "Lessa", "bio": "Weyrwoman.", "look": ""}
+    result = apply_dedup_groups(cast, [flar])
+    assert set(result) == {"f'lar_weyrleader", "lessa"}, result.keys()
+    # the surviving entry unions every member's bio: nothing the text said is lost
+    assert all(f"{cid} speaks." in result["f'lar_weyrleader"]["bio"] for cid in flar)
+    assert result["f'lar_weyrleader"]["name"] == "F'lar"
+    assert result["lessa"]["bio"] == "Weyrwoman."
+
+
+def test_large_group_with_distinct_display_names_is_still_refused() -> None:
+    # the bound's real target is unchanged: a broad answer naming DIFFERENT people never merges
+    cast = _cast()
+    result = apply_dedup_groups(cast, [list(cast)])
+    assert set(result) == set(cast)
+
+
+def test_large_group_with_a_missing_or_mixed_display_name_keeps_the_bound() -> None:
+    # a single name is only evidence when EVERY member carries it; one blank or one
+    # different name is not proof, so the bound still applies
+    ids = [f"id{i}" for i in range(MAX_DEDUP_GROUP + 2)]
+    blank = {cid: {"name": "F'lar", "bio": "b", "look": ""} for cid in ids}
+    blank[ids[-1]] = {"name": "", "bio": "b", "look": ""}
+    assert set(apply_dedup_groups(blank, [ids])) == set(ids)
+    mixed = {cid: {"name": "F'lar", "bio": "b", "look": ""} for cid in ids}
+    mixed[ids[-1]] = {"name": "F'nor", "bio": "b", "look": ""}
+    assert set(apply_dedup_groups(mixed, [ids])) == set(ids)

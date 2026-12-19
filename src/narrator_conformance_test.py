@@ -1,14 +1,21 @@
 """Narrator conformance: the refusals are the contract.
 
-Offline throughout: no engine, no network, no GPU. ``tts_kokoro_many`` is
-replaced by a double that writes deterministic, DISTINCT bytes per line through
-the real ``write_line_wav`` (so the sidecar binding is the genuine code path).
-Each test pins one invariant that, if it ever regressed, would let a book ship
-with two narrators.
+Offline throughout: no engine, no network, no GPU, and no engine module is ever
+replaced. The Kokoro batch route is injected through ``synthesize``'s own
+``synthesize_many`` interface: ``OfflineKokoro`` is a real implementation of that
+interface which writes distinct, valid PCM per line through the genuine
+``write_line_wav``, so sidecar binding is the production code path. The lexicon
+is a real one and its digest comes from the real resolver. The "renderer alive"
+refusal is produced by a real live process (this test's own pid) in the lock
+file. Each test pins one invariant that, if it regressed, lets a book ship with
+two narrators.
 """
 
+import fcntl
 import io
 import json
+import os
+import shutil
 import wave
 from pathlib import Path
 
@@ -17,7 +24,6 @@ import pytest
 from src import narrator_conformance as nc
 
 KORE = "af_kore"
-DIGEST = "d" * 64
 
 
 def _wav_bytes(seed: str, seconds: float = 0.05, rate: int = 24000) -> bytes:
@@ -33,10 +39,7 @@ def _wav_bytes(seed: str, seconds: float = 0.05, rate: int = 24000) -> bytes:
     return buf.getvalue()
 
 
-def _write_line(
-    path: Path, data: bytes, display: str, synth: str, speaker: str
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _params(data: bytes):
     with wave.open(io.BytesIO(data)) as w:
         params = type(
             "_P",
@@ -47,9 +50,16 @@ def _write_line(
                 "framerate": w.getframerate(),
             },
         )()
-        frames = w.readframes(w.getnframes())
+        return params, w.readframes(w.getnframes())
+
+
+def _write_line(
+    path: Path, data: bytes, display: str, synth: str, speaker: str, digest: str
+) -> None:
     from src.audio_synth import write_line_wav
 
+    path.parent.mkdir(parents=True, exist_ok=True)
+    params, frames = _params(data)
     write_line_wav(
         path,
         frames,
@@ -58,21 +68,46 @@ def _write_line(
             "display_text": display,
             "text": synth,
             "speaker": speaker,
-            "lexicon_digest": DIGEST,
+            "lexicon_digest": digest,
         },
     )
 
 
+class OfflineKokoro:
+    """A real SynthesizeMany: distinct valid 24 kHz PCM per line, bound through write_line_wav."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def __call__(self, jobs: list[dict]) -> list[Path]:
+        from src.audio_synth import write_line_wav
+
+        self.calls.extend(jobs)
+        for j in jobs:
+            params, frames = _params(
+                _wav_bytes(
+                    f"kore-{j['output_path'].parent.name}-{j['output_path'].name}"
+                )
+            )
+            write_line_wav(j["output_path"], frames, params, j)
+        return [j["output_path"] for j in jobs]
+
+
 # ##################################################################
 # a two-chapter project: 3 narrator + 2 character segments, all "rendered" by
-# a Breeze narrator. Built directly as the renderer would have left it, so the
-# tests exercise the real plan/verify/apply code against the real on-disk shape.
-def _project(tmp_path: Path) -> tuple[Path, Path, list[dict]]:
+# a Breeze narrator, with a real lexicon. Built as the renderer leaves it.
+def _project(tmp_path: Path) -> tuple[Path, Path]:
     project = tmp_path / "project"
     work = tmp_path / "work"
     (project / "script").mkdir(parents=True)
     (project / "audio").mkdir()
     (project / "voices").mkdir()
+    (project / "pronunciation.json").write_text(
+        json.dumps(
+            {"format": "pronunciation-lexicon-v1", "entries": {"Velari": "veh-LAR-ee"}}
+        ),
+        encoding="utf-8",
+    )
     (project / "breeze_voices.json").write_text(
         json.dumps(
             {
@@ -111,7 +146,7 @@ def _project(tmp_path: Path) -> tuple[Path, Path, list[dict]]:
         (project / "script" / f"{stem}.jsonl").write_text(
             "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
         )
-    # the renderer's on-disk narrator/character lines ("Breeze" bytes)
+    digest = _digest(project)
     segs = [
         ("01-one", "00000", "narrator", "First line."),
         ("01-one", "00001", "hero", "Says the hero."),
@@ -126,65 +161,64 @@ def _project(tmp_path: Path) -> tuple[Path, Path, list[dict]]:
             text,
             text,
             spk,
+            digest,
         )
     # a published chapter + M4B, as a finished render leaves them
     (project / "audio" / "01-one.wav").write_bytes(b"RIFF" + b"\0" * 200)
     (project / "audio" / "01-one.timeline.json").write_text(
-        json.dumps({"lexicon_digest": DIGEST}), encoding="utf-8"
+        json.dumps({"lexicon_digest": digest}), encoding="utf-8"
     )
     (project / "Book.m4b").write_bytes(b"M4B" + b"\0" * 100)
-    return project, work, segs
+    return project, work
 
 
-def _fake_kokoro(monkeypatch: pytest.MonkeyPatch, calls: list) -> None:
-    from src import arbiter_tts
+def _digest(project: Path) -> str:
+    from src.pronunciation import resolve_pronunciation
 
-    def many(jobs: list[dict]) -> list[Path]:
-        calls.extend(jobs)
-        for j in jobs:
-            # deterministic Kore bytes, distinct from any Breeze bytes and per line
-            data = _wav_bytes(
-                f"kore-{j['output_path'].parent.name}-{j['output_path'].name}"
-            )
-            with wave.open(io.BytesIO(data)) as w:
-                params = type(
-                    "_P",
-                    (),
-                    {
-                        "sampwidth": w.getsampwidth(),
-                        "nchannels": w.getnchannels(),
-                        "framerate": w.getframerate(),
-                    },
-                )()
-                frames = w.readframes(w.getnframes())
-            from src.audio_synth import write_line_wav
+    return resolve_pronunciation(project).digest
 
-            write_line_wav(j["output_path"], frames, params, j)
-        return [j["output_path"] for j in jobs]
 
-    monkeypatch.setattr(arbiter_tts, "tts_kokoro_many", many)
-    from src.pronunciation import Pronunciation
+def _prepared(tmp_path: Path) -> tuple[Path, Path, OfflineKokoro]:
+    """Plan built and every narrator segment staged on Kore, via the injected route."""
+    project, work = _project(tmp_path)
+    kokoro = OfflineKokoro()
+    nc.build_plan(project, work)
+    nc.synthesize(project, KORE, work, kokoro)
+    return project, work, kokoro
 
-    # the genuine Pronunciation type with no lexicon: render() is identity and
-    # replacements() yields nothing, exactly like an unlexiconed production
-    monkeypatch.setattr(
-        "src.pronunciation.resolve_pronunciation",
-        lambda p: Pronunciation(DIGEST, {}, None),
-    )
+
+def _copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+
+
+def _line_wavs(project: Path, speaker: str) -> dict:
+    # only line WAVs (under a .lines_* dir) carry a provenance sidecar; a
+    # published chapter WAV has a .timeline.json and no speaker
+    return {
+        p: nc._sha256(p)
+        for p in (project / "audio").glob(".lines_*/*.wav")
+        if json.loads(p.with_suffix(".json").read_text()).get("speaker") == speaker
+    }
+
+
+def _swap_all_in(project: Path, work: Path, ledger: dict) -> None:
+    for s in ledger["segments"]:
+        staged = work / nc.STAGING_NAME / s["chapter"] / s["line"]
+        dst = project / "audio" / f".lines_{s['chapter']}" / s["line"]
+        _copy(staged, dst)
+        _copy(staged.with_suffix(".json"), dst.with_suffix(".json"))
 
 
 # ##################################################################
 # plan
 def test_plan_enumerates_every_narrator_segment_and_records_preswap_sha(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
-    project, work, segs = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
+    project, work = _project(tmp_path)
     plan = nc.build_plan(project, work)
-    narrator = [s for s in segs if s[2] == "narrator"]
-    assert plan["narrator_segments"] == len(narrator) == 3
-    assert plan["rendered_narrator_segments"] == 3
-    assert plan["lexicon_digest"] == DIGEST
+    assert plan["narrator_segments"] == 3 and plan["rendered_narrator_segments"] == 3
+    assert plan["lexicon_digest"] == _digest(project)
     for s in plan["segments"]:
         assert s["on_disk"]["sha256"] == nc._sha256(
             project / "audio" / f".lines_{s['chapter']}" / s["line"]
@@ -196,11 +230,8 @@ def test_plan_enumerates_every_narrator_segment_and_records_preswap_sha(
     assert (work / nc.LEDGER_NAME).exists()
 
 
-def test_plan_refuses_when_disk_disagrees_with_the_plan(
-    tmp_path: Path, monkeypatch
-) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
+def test_plan_refuses_when_disk_disagrees_with_the_plan(tmp_path: Path) -> None:
+    project, work = _project(tmp_path)
     side = project / "audio" / ".lines_01-one" / "00000.json"
     bound = json.loads(side.read_text())
     bound["synthesis_text"] = "Something else was rendered here."
@@ -217,27 +248,24 @@ def test_plan_requires_an_isolated_work_tree(tmp_path: Path) -> None:
 # ##################################################################
 # synthesize: separate tree, every narrator line on the stock voice
 def test_synthesize_stages_kore_outside_the_project_and_writes_the_ledger(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
-    project, work, _ = _project(tmp_path)
-    calls: list = []
-    _fake_kokoro(monkeypatch, calls)
+    project, work = _project(tmp_path)
+    kokoro = OfflineKokoro()
     nc.build_plan(project, work)
-    ledger = nc.synthesize(project, KORE, work)
-    assert len(calls) == 3 and all(
-        j["voice"] == KORE and j["speaker"] == "narrator" for j in calls
-    )
-    # synthesis text, never display text, is what the engine is asked to speak
+    ledger = nc.synthesize(project, KORE, work, kokoro)
+    assert len(kokoro.calls) == 3
+    assert all(j["voice"] == KORE and j["speaker"] == "narrator" for j in kokoro.calls)
+    # the engine is asked to speak the lexicon-respelled synthesis text
     assert all(
-        j["text"] == j["display_text"] for j in calls
-    )  # no lexicon respelling in this fixture
-    staging = work / nc.STAGING_NAME
+        j["text"] == j["display_text"] for j in kokoro.calls
+    )  # no respelling hits these lines
     assert (
         ledger["format"] == "narrator-identity-ledger-v1"
         and ledger["stock_voice"] == KORE
     )
     for s in ledger["segments"]:
-        staged = staging / s["chapter"] / s["line"]
+        staged = work / nc.STAGING_NAME / s["chapter"] / s["line"]
         assert staged.is_file() and staged.with_suffix(".json").is_file()
         assert nc._sha256(staged) == s["kore_sha256"] != s["on_disk"]["sha256"]
     # the live project's narrator lines are untouched by synthesize
@@ -248,26 +276,28 @@ def test_synthesize_stages_kore_outside_the_project_and_writes_the_ledger(
     assert not (project / nc.STAGING_NAME).exists()
 
 
-def test_synthesize_rejects_a_voice_outside_the_bank(
-    tmp_path: Path, monkeypatch
-) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
+def test_synthesize_uses_the_real_kokoro_route_by_default() -> None:
+    # the default route is the production tts_kokoro_many, resolved lazily
+    import inspect
+
+    assert "tts_kokoro_many" in inspect.getsource(nc.kokoro_many)
+    assert "tts_kokoro_many" not in inspect.getsource(nc.synthesize)
+
+
+def test_synthesize_rejects_a_voice_outside_the_bank(tmp_path: Path) -> None:
+    project, work = _project(tmp_path)
     nc.build_plan(project, work)
     with pytest.raises(nc.ConformanceError, match="not a Kokoro voice"):
-        nc.synthesize(project, "af_nobody", work)
+        nc.synthesize(project, "af_nobody", work, OfflineKokoro())
 
 
 # ##################################################################
 # verify: 100% identity or refuse
-def test_verify_refuses_mixed_narrator(tmp_path: Path, monkeypatch) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
-    nc.build_plan(project, work)
-    ledger = nc.synthesize(project, KORE, work)
-    # swap ONE narrator line to Kore, leave two as Breeze: a mixed book
-    s0 = ledger["segments"][0]
-    shutil_copy(
+def test_verify_refuses_mixed_narrator(tmp_path: Path) -> None:
+    project, work, _ = _prepared(tmp_path)
+    ledger = json.loads((work / nc.LEDGER_NAME).read_text())
+    s0 = ledger["segments"][0]  # swap ONE narrator line to Kore, leave two Breeze
+    _copy(
         work / nc.STAGING_NAME / s0["chapter"] / s0["line"],
         project / "audio" / f".lines_{s0['chapter']}" / s0["line"],
     )
@@ -277,11 +307,8 @@ def test_verify_refuses_mixed_narrator(tmp_path: Path, monkeypatch) -> None:
     assert report["kore"] == 1 and report["mixed_or_breeze"] == 2 and not report["ok"]
 
 
-def test_verify_refuses_unknown_narrator_bytes(tmp_path: Path, monkeypatch) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
-    nc.build_plan(project, work)
-    nc.synthesize(project, KORE, work)
+def test_verify_refuses_unknown_narrator_bytes(tmp_path: Path) -> None:
+    project, work, _ = _prepared(tmp_path)
     s0 = json.loads((work / nc.LEDGER_NAME).read_text())["segments"][0]
     (project / "audio" / f".lines_{s0['chapter']}" / s0["line"]).write_bytes(
         _wav_bytes("neither")
@@ -292,32 +319,15 @@ def test_verify_refuses_unknown_narrator_bytes(tmp_path: Path, monkeypatch) -> N
     assert any("unknown narrator bytes" in p for p in report["problems"])
 
 
-def test_verify_passes_only_when_every_narrator_line_is_kore(
-    tmp_path: Path, monkeypatch
-) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
-    nc.build_plan(project, work)
-    ledger = nc.synthesize(project, KORE, work)
-    for s in ledger["segments"]:
-        shutil_copy(
-            work / nc.STAGING_NAME / s["chapter"] / s["line"],
-            project / "audio" / f".lines_{s['chapter']}" / s["line"],
-        )
-        shutil_copy(
-            work / nc.STAGING_NAME / s["chapter"] / s["line"].replace(".wav", ".json"),
-            project
-            / "audio"
-            / f".lines_{s['chapter']}"
-            / s["line"].replace(".wav", ".json"),
-        )
+def test_verify_passes_only_when_every_narrator_line_is_kore(tmp_path: Path) -> None:
+    project, work, _ = _prepared(tmp_path)
+    _swap_all_in(project, work, json.loads((work / nc.LEDGER_NAME).read_text()))
     report = nc.verify(project, work)
     assert report["ok"] and report["kore"] == report["narrator_segments"] == 3
 
 
-def test_verify_refuses_before_synthesize(tmp_path: Path, monkeypatch) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
+def test_verify_refuses_before_synthesize(tmp_path: Path) -> None:
+    project, work = _project(tmp_path)
     nc.build_plan(project, work)
     with pytest.raises(nc.ConformanceError, match="run synthesize first"):
         nc.verify(project, work)
@@ -325,28 +335,18 @@ def test_verify_refuses_before_synthesize(tmp_path: Path, monkeypatch) -> None:
 
 # ##################################################################
 # apply: the only project-writing step, and only at the boundary
-def test_apply_refuses_while_the_renderer_holds_the_lock(
-    tmp_path: Path, monkeypatch
-) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
-    nc.build_plan(project, work)
-    nc.synthesize(project, KORE, work)
-    (project / ".pipeline.lock").write_text("98598\n")
-    from src import audiobook_request
-
-    monkeypatch.setattr(audiobook_request, "live_pid", lambda pid: True)
-    with pytest.raises(nc.ConformanceError, match="renderer pid 98598 still holds"):
+def test_apply_refuses_while_a_live_renderer_holds_the_lock(tmp_path: Path) -> None:
+    # a REAL live process (this test's own pid) named in the lock file
+    project, _, _ = _prepared(tmp_path)
+    (project / ".pipeline.lock").write_text(f"{os.getpid()}\n")
+    with pytest.raises(
+        nc.ConformanceError, match=f"renderer pid {os.getpid()} still holds"
+    ):
         nc.require_boundary(project)
 
 
-def test_apply_refuses_when_the_lock_file_is_held(tmp_path: Path, monkeypatch) -> None:
-    import fcntl
-
-    project, _, _ = _project(tmp_path)
-    from src import audiobook_request
-
-    monkeypatch.setattr(audiobook_request, "pipeline_pid", lambda p: None)
+def test_apply_refuses_when_the_lock_file_is_held(tmp_path: Path) -> None:
+    project, _, _ = _prepared(tmp_path)
     lock = project / ".pipeline.lock"
     lock.write_text("")
     with lock.open("a+b") as holder:
@@ -356,15 +356,9 @@ def test_apply_refuses_when_the_lock_file_is_held(tmp_path: Path, monkeypatch) -
 
 
 def test_apply_refuses_when_narrator_lines_drifted_since_the_plan(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
-    nc.build_plan(project, work)
-    nc.synthesize(project, KORE, work)
-    from src import audiobook_request
-
-    monkeypatch.setattr(audiobook_request, "pipeline_pid", lambda p: None)
+    project, work, _ = _prepared(tmp_path)
     (project / "audio" / ".lines_01-one" / "00000.wav").write_bytes(
         _wav_bytes("re-rendered")
     )
@@ -379,15 +373,9 @@ def test_apply_refuses_when_narrator_lines_drifted_since_the_plan(
 
 
 def test_apply_refuses_when_the_render_is_not_at_a_whole_book_boundary(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
-    nc.build_plan(project, work)
-    nc.synthesize(project, KORE, work)
-    from src import audiobook_request
-
-    monkeypatch.setattr(audiobook_request, "pipeline_pid", lambda p: None)
+    project, work, _ = _prepared(tmp_path)
     (project / "audio" / ".lines_02-two" / "00000.wav").unlink()
     with pytest.raises(nc.ConformanceError, match="not rendered yet"):
         nc.apply(
@@ -399,16 +387,8 @@ def test_apply_refuses_when_the_render_is_not_at_a_whole_book_boundary(
         )
 
 
-def test_apply_swaps_narrator_only_and_forces_republish(
-    tmp_path: Path, monkeypatch
-) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
-    nc.build_plan(project, work)
-    nc.synthesize(project, KORE, work)
-    from src import audiobook_request
-
-    monkeypatch.setattr(audiobook_request, "pipeline_pid", lambda p: None)
+def test_apply_swaps_narrator_only_and_forces_republish(tmp_path: Path) -> None:
+    project, work, _ = _prepared(tmp_path)
     hero_before = _line_wavs(project, "hero")
     receipt = nc.apply(
         project,
@@ -417,13 +397,12 @@ def test_apply_swaps_narrator_only_and_forces_republish(
         display_author=None,
         resume=False,
     )
-    # every narrator line is now the Kore bytes and verifies 100%
     report = nc.verify(project, work)
-    assert report["ok"] and report["kore"] == 3
-    assert receipt["swapped_narrator_lines"] == 3
+    assert (
+        report["ok"] and report["kore"] == 3 and receipt["swapped_narrator_lines"] == 3
+    )
     # character lines: byte-identical, untouched
-    hero_after = _line_wavs(project, "hero")
-    assert hero_before == hero_after and len(hero_after) == 2
+    assert _line_wavs(project, "hero") == hero_before and len(hero_before) == 2
     # the synthesis choke point's prerequisites: manifest pin entry + stock pin file
     assert json.loads((project / "breeze_voices.json").read_text())["narrator"] == {
         "kokoro_voice": KORE,
@@ -431,7 +410,6 @@ def test_apply_swaps_narrator_only_and_forces_republish(
         "description": "A steady narrator.",
     }
     assert (project / "narrator_stock_voice.txt").read_text().strip() == KORE
-    # every chapter forced to republish; the stale M4B removed
     assert (project / "audio" / "01-one.timeline.pending").exists()
     assert not (project / "Book.m4b").exists() and receipt["removed_m4b"] == [
         "Book.m4b"
@@ -439,35 +417,28 @@ def test_apply_swaps_narrator_only_and_forces_republish(
     assert receipt["chapters_marked_pending"] == 1
 
 
-def test_apply_resume_runs_the_real_pipeline_then_verifies(
-    tmp_path: Path, monkeypatch
+def test_apply_resume_runs_the_pipeline_seam_then_verifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
-    nc.build_plan(project, work)
-    nc.synthesize(project, KORE, work)
-    from src import audiobook_request
-
-    monkeypatch.setattr(audiobook_request, "pipeline_pid", lambda p: None)
+    project, work, _ = _prepared(tmp_path)
     ran: list = []
-
-    def fake_pipeline(
-        source, project, display_author=None, series_required_characters=None
-    ):
-        ran.append((source, project, display_author))
-
-    # patch the module's own seam: importing src.pipeline (-> character_analysis)
-    # from a test has session-wide side effects for other test modules
-    monkeypatch.setattr(nc, "resume_pipeline", fake_pipeline)
+    # the module's own seam, not src.pipeline: importing src.pipeline from a test
+    # has session-wide side effects for other test modules
+    monkeypatch.setattr(nc, "resume_pipeline", lambda *a, **k: ran.append((a, k)))
     nc.apply(
         project, source=Path("book.epub"), work=work, display_author="Anne McCaffrey"
     )
-    assert ran == [(Path("book.epub"), project, "Anne McCaffrey")]
+    assert ran == [
+        (
+            (Path("book.epub"), project),
+            {"display_author": "Anne McCaffrey", "series_required_characters": []},
+        )
+    ]
 
 
-def test_resume_seam_delegates_to_the_real_pipeline(monkeypatch) -> None:
-    # the seam must call the genuine run_audiobook_pipeline with the exact
-    # arguments; the only test that imports src.pipeline, deliberately
+def test_resume_seam_delegates_to_the_real_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import src.pipeline
 
     seen: list = []
@@ -493,14 +464,9 @@ def test_resume_seam_delegates_to_the_real_pipeline(monkeypatch) -> None:
     ]
 
 
-def test_apply_staged_line_must_match_the_ledger(tmp_path: Path, monkeypatch) -> None:
-    project, work, _ = _project(tmp_path)
-    _fake_kokoro(monkeypatch, [])
-    nc.build_plan(project, work)
-    ledger = nc.synthesize(project, KORE, work)
-    from src import audiobook_request
-
-    monkeypatch.setattr(audiobook_request, "pipeline_pid", lambda p: None)
+def test_apply_staged_line_must_match_the_ledger(tmp_path: Path) -> None:
+    project, work, _ = _prepared(tmp_path)
+    ledger = json.loads((work / nc.LEDGER_NAME).read_text())
     s0 = ledger["segments"][0]
     (work / nc.STAGING_NAME / s0["chapter"] / s0["line"]).write_bytes(
         _wav_bytes("tampered")
@@ -518,25 +484,3 @@ def test_apply_staged_line_must_match_the_ledger(tmp_path: Path, monkeypatch) ->
         nc._sha256(project / "audio" / f".lines_{s0['chapter']}" / s0["line"])
         == s0["on_disk"]["sha256"]
     )
-
-
-# ##################################################################
-def _speaker(path: Path) -> str:
-    # only line WAVs (under a .lines_* dir) carry a provenance sidecar; a
-    # published chapter WAV has a .timeline.json and no speaker
-    return json.loads(path.with_suffix(".json").read_text()).get("speaker")
-
-
-def _line_wavs(project: Path, speaker: str) -> dict:
-    return {
-        p: nc._sha256(p)
-        for p in (project / "audio").glob(".lines_*/*.wav")
-        if _speaker(p) == speaker
-    }
-
-
-def shutil_copy(src: Path, dst: Path) -> None:
-    import shutil
-
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)

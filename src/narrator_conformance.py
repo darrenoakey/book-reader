@@ -43,6 +43,7 @@ import os
 import shutil
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 LEDGER_NAME = "narrator_identity_ledger.json"
@@ -193,13 +194,29 @@ def load_plan(work: Path) -> dict:
 # synthesize
 # every narrator segment on the Kokoro stock voice, into a separate tree; the
 # project's audio directory is never written here
-def synthesize(project: Path, voice: str, work: Path) -> dict:
+# the batch synthesis boundary: fills every job's output_path WAV. The
+# production route is tts_kokoro_many; a caller may supply any implementation
+# with the same contract (an offline one that writes real PCM through
+# write_line_wav, for example), so this module depends on an interface rather
+# than on a specific engine import.
+SynthesizeMany = Callable[[list[dict]], list[Path]]
+
+
+def kokoro_many(jobs: list[dict]) -> list[Path]:
     from src.arbiter_tts import tts_kokoro_many
+
+    return tts_kokoro_many(jobs)
+
+
+def synthesize(
+    project: Path, voice: str, work: Path, synthesize_many: SynthesizeMany | None = None
+) -> dict:
     from src.audio_synth import line_job_cached
     from src.kokoro_voices import ALL_VOICES
 
     if voice not in ALL_VOICES:
         raise ConformanceError(f"{voice!r} is not a Kokoro voice in the installed bank")
+    synthesize_many = synthesize_many or kokoro_many
     project = Path(project)
     plan = load_plan(work)
     staging = Path(work) / STAGING_NAME
@@ -222,7 +239,7 @@ def synthesize(project: Path, voice: str, work: Path) -> dict:
         f"  {len(jobs)} narrator segments to render on Kokoro {voice} (staging {staging})"
     )
     if jobs:
-        tts_kokoro_many(jobs)
+        synthesize_many(jobs)
     # every staged line must now be a bound, cached Kokoro line
     missing = []
     for s in plan["segments"]:

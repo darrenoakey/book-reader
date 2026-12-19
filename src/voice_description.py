@@ -80,46 +80,59 @@ def _constraint_text(plan: dict, char_id: str) -> str:
 # known gender/age/accent from the plan must survive the description text,
 # with ONE bounded model re-ask; a still-contradicting description fails
 # closed (better no clip than a wrong-gender one).
+# How many model re-asks a contradicting description gets before the step fails
+# closed. The answer cache is keyed on the prompt, so a single repair whose
+# prompt is fixed would replay the same failing pair on every resume forever;
+# each attempt's prompt names the attempt, which makes it a fresh question.
+DESCRIPTION_REPAIR_MAX_ATTEMPTS = 3
+
+
 async def _validated_description(char_id: str, prompt: str, plan: dict | None, cache_root: Path | str | None) -> str:
-    text = self_description(await query_sonnet(prompt, cache_root))
     profile = (plan or {}).get("characters", {}).get(char_id) or {}
+    text = self_description(await query_sonnet(prompt, cache_root))
     violations = description_violations(text, profile)
     if not violations:
         return text
     print(f"  {char_id}: description contradicts cast plan ({'; '.join(violations)}) — one bounded repair")
-    repair = (
-        prompt + "\n\nYour previous reply was:\n" + text
-        + "\n\nIt contradicted the casting plan:\n"
-        + "\n".join(f"- {v}" for v in violations)
-        + "\n\nRewrite the voice description so it satisfies EVERY constraint exactly "
-        "(state the correct gender, age band and accent explicitly, including a literal "
-        f"age cue for {profile.get('age_band', 'unknown')!r}). Output the voice "
-        "description text only."
-    )
-    text2 = self_description(await query_sonnet(repair, cache_root))
-    if not description_violations(text2, profile):
-        return text2
-    # Deterministic last resort: if the model re-emitted sung-delivery wording, strip those clauses
-    # programmatically so the result is guaranteed spoken-only rather than failing the whole pipeline.
-    # Only the musical-delivery violation is auto-strippable; a gender/age/accent contradiction still
-    # fails closed (a wrong-gender clip is worse than none).
-    from src.voice_acoustic import add_planned_age_cue, strip_musical_delivery
+    for attempt in range(1, DESCRIPTION_REPAIR_MAX_ATTEMPTS + 1):
+        repair = (
+            prompt
+            + f"\n\nYour previous reply was (attempt {attempt} of {DESCRIPTION_REPAIR_MAX_ATTEMPTS}):\n"
+            + text
+            + "\n\nIt contradicted the casting plan:\n"
+            + "\n".join(f"- {v}" for v in violations)
+            + "\n\nRewrite the voice description so it satisfies EVERY constraint exactly "
+            "(state the correct gender, age band and accent explicitly, including a literal "
+            f"age cue for {profile.get('age_band', 'unknown')!r}). Output the voice "
+            "description text only."
+        )
+        text = self_description(await query_sonnet(repair, cache_root))
+        violations = description_violations(text, profile)
+        if not violations:
+            return text
+        # Deterministic last resort: if the model re-emitted sung-delivery wording, strip those clauses
+        # programmatically so the result is guaranteed spoken-only rather than failing the whole pipeline.
+        # Only the musical-delivery violation is auto-strippable; a gender/age/accent contradiction still
+        # fails closed (a wrong-gender clip is worse than none).
+        from src.voice_acoustic import add_planned_age_cue, strip_musical_delivery
 
-    remaining = description_violations(text2, profile)
-    musical = [v for v in remaining if "musical/sung delivery" in v]
-    missing_age = [v for v in remaining if v.endswith("age cue") and v.startswith("description has no")]
-    if remaining and len(musical) + len(missing_age) == len(remaining):
-        candidate = strip_musical_delivery(text2) if musical else text2
-        if candidate and missing_age:
-            candidate = add_planned_age_cue(candidate, profile)
-        if candidate and not description_violations(candidate, profile):
-            fixes = (["removed residual sung-delivery wording"] if musical else []) + (
-                ["stated the planned age"] if missing_age else [])
-            print(f"  {char_id}: {' and '.join(fixes)} deterministically")
-            return candidate
+        musical = [v for v in violations if "musical/sung delivery" in v]
+        missing_age = [v for v in violations if v.endswith("age cue") and v.startswith("description has no")]
+        if len(musical) + len(missing_age) == len(violations):
+            candidate = strip_musical_delivery(text) if musical else text
+            if candidate and missing_age:
+                candidate = add_planned_age_cue(candidate, profile)
+            if candidate and not description_violations(candidate, profile):
+                fixes = (["removed residual sung-delivery wording"] if musical else []) + (
+                    ["stated the planned age"] if missing_age else []
+                )
+                print(f"  {char_id}: {' and '.join(fixes)} deterministically")
+                return candidate
+        if attempt < DESCRIPTION_REPAIR_MAX_ATTEMPTS:
+            print(f"  {char_id}: repair attempt {attempt} still contradicts ({'; '.join(violations)}) — re-asking")
     raise ValueError(
-        f"voice description for {char_id} contradicts the cast plan after repair: "
-        + "; ".join(description_violations(text2, profile))
+        f"voice description for {char_id} contradicts the cast plan after {DESCRIPTION_REPAIR_MAX_ATTEMPTS} repair attempts: "
+        + "; ".join(violations)
     )
 
 

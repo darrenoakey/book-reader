@@ -273,6 +273,26 @@ def _record_narrator_choice(project: Path, job: dict) -> None:
     path.write_text(text + "\n", encoding="utf-8")
 
 
+# pin narrator stock voice
+# The Kokoro stock narrator (Kore) is decided once at admission, exactly like the
+# attribution engine, and recorded in narrator_stock_voice.txt: the file the
+# synthesis choke point already treats as authoritative. Before this, nothing
+# wrote that file, so a project without one silently cloned the narrator on
+# Breeze and narrated a whole book in the wrong voice with no failure.
+def _record_narrator_stock_voice(
+    project: Path, job: dict, config_path: Path | None = None
+) -> None:
+    from src import narrator_stock
+
+    if narrator_stock.pinned(project) is not None:
+        return  # an admitted production keeps the narrator it was admitted with
+    voice = narrator_stock.resolve_for_admission(
+        job.get("narrator_stock_voice"), config_path
+    )
+    if voice is not None:
+        narrator_stock.pin(project, voice)
+
+
 def _record_attribution_mode(project: Path, job: dict, config_path: Path | None = None) -> None:
     """Pin the attribution engine at admission beside the production.
 
@@ -826,6 +846,7 @@ def _bind_production(
     if not (project / PREPARED_NAME).is_file():
         # preparation already described the narrator from the recorded choice
         _record_narrator_choice(project, job)
+    _record_narrator_stock_voice(project, job, config_path)
     _record_attribution_mode(project, job, config_path)
     if parent_project is not None:
         from src.series_voices import set_series_parent

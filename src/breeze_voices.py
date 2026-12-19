@@ -140,9 +140,14 @@ def _design_checked(
 # prepare breeze voices
 # design one reference clip per character (or only the `only` ids); returns breeze_voices.json path
 def prepare_breeze_voices(output_dir: Path, only: set[str] | None = None) -> Path:
+    from src.narrator_stock import require_narrator_route
     from src.voice_assets import require_profile_pitch
     from src.voice_pitch import pitch_violations, profile_for
 
+    # Before a single clip is designed: a deployment that declared a Kokoro stock
+    # narrator must not have that narrator silently cloned by Breeze. Weyrs was
+    # narrated on Breeze for 6+ hours because this check did not exist.
+    require_narrator_route(output_dir, "breeze")
     voices_json = output_dir / "voices.json"
     if not voices_json.exists():
         raise ValueError("voices.json not found — run the voices_desc step first")

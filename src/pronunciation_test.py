@@ -916,3 +916,76 @@ def test_plain_m4b_receipt_binds_selected_chapter_bytes(tmp_path: Path) -> None:
     assert json.loads(receipt.read_bytes())["lexicon_digest"] == ""
     with pytest.raises(ValueError, match="stale pronunciation audio"):
         assemble_m4b(project, "Velari Waits", "Ada Tester")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("P-o-l, P O L, P ol, Po-l, P‑o‑l.", "Pohl, Pohl, Pohl, Pohl, Pohl."),
+        ("c onnor’s note and Pi e mur.", "Kon-or’s note and Pee-mur."),
+        ("Pi\u00ademur spoke.", "Pee-mur spoke."),
+        ("P-O-L-X; X-P-O-L; U-S-A.", "P-O-L-X; X-P-O-L; U-S-A."),
+        ("A lone figure saw P. Ol.", "A lone figure saw P. Ol."),
+        ("Qev-rin spoke; Q e v r i n nodded.", "Keh-vren spoke; KEV-rin nodded."),
+        ("Auvra told Keln and Elara.", "Auvra told Keln and a-LAR-ah."),
+    ],
+)
+def test_fragmented_names_at_narration_boundary(tmp_path: Path, text: str, expected: str) -> None:
+    write_lexicon(tmp_path, {
+        "Pol": "Pohl", "Connor": "Kon-or", "Piemur": "Pee-mur", "Alone": "Ah-loan",
+        "Qevrin": "KEV-rin", "Qev-rin": "Keh-vren",
+        "Auvra": "A-W-vra", "Keln": "K E L N", "Elara": "a-LAR-ah",
+    })
+    assert pronounce_text(text, tmp_path) == expected
+
+
+def test_fragment_repair_changes_only_spoken_audio_input(tmp_path: Path) -> None:
+    script = tmp_path / "01-narration.jsonl"
+    source = '{"narrator":"P-o-l called Auvra."}\n{"other":"NASA replied."}\n'
+    script.write_text(source, encoding="utf-8")
+    write_lexicon(tmp_path, {"Pol": "Pohl", "Auvra": "A-W-vra"})
+    _, _, jobs, _ = plan_chapter(script, tmp_path / "audio", tmp_path / "voices", {"narrator", "other"})
+    assert [(job["speaker"], job["text"], job["display_text"]) for job in jobs] == [
+        ("narrator", "Pohl called Auvra.", "P-o-l called Auvra."),
+        ("other", "NASA replied.", "NASA replied."),
+    ]
+    assert script.read_text(encoding="utf-8") == source
+
+
+def test_fragment_repair_reuses_only_unchanged_cached_audio(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from src.audio_synth import write_line_wav
+
+    script = tmp_path / "01-narration.jsonl"
+    script.write_text('{"narrator":"P-o-l arrived."}\n{"narrator":"Everyone waved."}\n', encoding="utf-8")
+    write_lexicon(tmp_path, {"Pol": "Pohl"})
+    project_audio = (script, tmp_path / "audio", tmp_path / "voices", {"narrator"})
+    repaired = pronunciation.resolve_pronunciation(tmp_path)
+    old = replace(repaired, fragmented_pattern=None)
+    _, _, old_jobs, _ = plan_chapter(*project_audio, pronunciation=old)
+    params = SimpleNamespace(sampwidth=2, nchannels=1, framerate=24000, nframes=200)
+    for job in old_jobs:
+        write_line_wav(job["output_path"], b"\x01\x00" * 200, params, job)
+    _, _, new_jobs, _ = plan_chapter(*project_audio, pronunciation=repaired)
+    assert [job["text"] for job in new_jobs] == ["Pohl arrived."]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Dragonsdawn ch.10 prose: a word plus the article "a" is not the name Lessa
+        ("much less a trace of it", "much less a trace of it"),
+        ("Less a dragon than a lizard.", "Less a dragon than a lizard."),
+        ("past the manor a mile away", "past the manor a mile away"),
+        # genuine damage to the same names is still repaired
+        ("L essa smiled.", "LESS-uh smiled."),
+        ("L e s s a smiled.", "LESS-uh smiled."),
+        ("Les\u00adsa smiled.", "LESS-uh smiled."),
+        ("Mano\u00adra waited.", "muh-NOR-uh waited."),
+    ],
+)
+def test_fragment_repair_leaves_article_prose_alone(tmp_path: Path, text: str, expected: str) -> None:
+    write_lexicon(tmp_path, {"Lessa": "LESS-uh", "Manora": "muh-NOR-uh"})
+    assert pronounce_text(text, tmp_path) == expected

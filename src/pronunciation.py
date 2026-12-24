@@ -43,13 +43,18 @@ LEXICON_FORMAT = "pronunciation-lexicon-v1"
 # These strings are part of the digest: changing the matching or rendering
 # semantics must invalidate cached audio even when the entries are unchanged.
 MATCH_VERSION = "pronounce-match-v3"
-RENDER_VERSION = "pronounce-render-v3"
+RENDER_VERSION = "pronounce-render-v4"
 
 # ##################################################################
 # name normalization
 # Apostrophe variants share one identity; NFKC handles typographic drift.
 _APOSTROPHES = str.maketrans(dict.fromkeys("\u2019\u02bc`", "'"))
 _MAX_PARENT_DEPTH = 32
+# Ordinary punctuation and line breaks are not evidence of a damaged name.
+_FRAGMENT_GAP = r"[ \u00ad\u2010\u2011-]+"
+_FRAGMENT_SPLIT = re.compile(_FRAGMENT_GAP)
+_SPELLED_PARTS = re.compile(r"(?<![\w'’])[A-Za-z](?:[ .\u2010\u2011-]+[A-Za-z](?![\w'’]))+")
+
 
 
 def _fold_normalized(text: str) -> str:
@@ -180,10 +185,14 @@ class Pronunciation:
     digest: str
     entries: dict[str, str]
     pattern: re.Pattern | None
+    fragmented_pattern: re.Pattern | None = None
 
     def replacements(self, text: str) -> Iterator[tuple[int, int, str]]:
         """Yield nonoverlapping replacements as original-text offsets and respellings."""
-        return _replacements(text, self.entries, self.pattern)
+        exact = _replacements(text, self.entries, self.pattern)
+        if self.fragmented_pattern is None:
+            return exact
+        return _merge_matches(exact, _fragment_matches(text, self.entries, self.fragmented_pattern))
 
     def render(self, text: str) -> str:
         out: list[str] = []
@@ -205,7 +214,7 @@ def resolve_pronunciation(project: Path) -> Pronunciation:
     merged: dict[str, str] = {}
     for source in reversed(sources):
         if source is not None:
-            merged.update((fold_name(name), respelling) for name, respelling in source.entries.items())
+            merged.update((fold_name(name), _speakable(name, respelling)) for name, respelling in source.entries.items())
     for spelling, respelling in _verified_variants(directories, sources, cast).items():
         merged.setdefault(spelling, respelling)
     digest = hashlib.sha256(f"{MATCH_VERSION}\0{RENDER_VERSION}\0".encode())
@@ -218,7 +227,7 @@ def resolve_pronunciation(project: Path) -> Pronunciation:
             raw = source.raw if source is not None else b""
             digest.update(len(raw).to_bytes(8, "big"))
             digest.update(raw)
-    return Pronunciation(digest.hexdigest(), merged, _pattern_for(merged))
+    return Pronunciation(digest.hexdigest(), merged, _pattern_for(merged), _fragment_pattern(merged))
 
 
 def lexicon_digest(project: Path) -> str:
@@ -274,6 +283,91 @@ def _replacements(
             continue
         yield boundaries[start], boundaries[end], entries[folded[start:end]]
         pos = end
+
+def _speakable(name: str, respelling: str) -> str:
+    """Do not feed letter-by-letter guesses from the generated lexicon to TTS."""
+    # Two or more isolated letters are an explicit spelling sequence. Also
+    # catch a lone consonant separated from a larger phonetic syllable, but
+    # keep ordinary vowels in respellings such as "a-DEE-va".
+    parts = _FRAGMENT_SPLIT.split(respelling.strip())
+    if _SPELLED_PARTS.search(respelling) or (
+        len(parts) > 1 and any(len(part) == 1 and part.lower() in "bcdfghjklmnpqrstvxz" for part in parts)
+    ):
+        return name
+    return respelling
+
+
+def _fragment_pattern(entries: dict[str, str]) -> re.Pattern | None:
+    # Only names already established in the effective lexicon can be repaired.
+    names = sorted((key for key in entries if re.fullmatch(r"[a-z]{3,32}", key)), key=lambda key: (-len(key), key))
+    if not names:
+        return None
+    gap = f"(?:{_FRAGMENT_GAP})?"
+    # Skip ordinary intact words; a gap must begin within this name. Matching
+    # ignores case (OCR drop caps lose it); _fragment_matches rejects prose.
+    variants = "|".join(gap.join(name) for name in names)
+    return re.compile(rf"(?<![\w’']) (?=[A-Za-z]+{_FRAGMENT_GAP}) (?:{variants}) (?![\w])", re.IGNORECASE | re.VERBOSE)
+
+
+def _fragment_matches(
+    text: str, entries: dict[str, str], pattern: re.Pattern,
+) -> Iterator[tuple[int, int, str]]:
+    for match in pattern.finditer(text):
+        raw = match.group()
+        parts = _FRAGMENT_SPLIT.split(raw)
+        if len(parts) < 2:
+            continue
+        # "A lone" and "I van..." can be ordinary prose, not a split name.
+        # Likewise never silently join multiple whole words on whitespace.
+        separators = _FRAGMENT_SPLIT.findall(raw)
+        if all(sep.isspace() for sep in separators) and (
+            parts[0] in {"A", "a", "I", "i"} or not any(len(part) == 1 for part in parts)
+        ):
+            continue
+        # A spaced one-letter English word beside a real word is prose, wherever
+        # it sits: Dragonsdawn's "much less a trace" is not the name Lessa. A
+        # name spaced out letter by letter (every part a single letter) stays.
+        if (
+            all(sep.isspace() for sep in separators)
+            and any(part in {"a", "A", "I"} for part in parts)
+            and any(len(part) > 1 for part in parts)
+        ):
+            continue
+        # A typographic dash is ambiguous without a singleton (unless it is a
+        # discretionary soft hyphen). Genuine known hyphenated names stay exact.
+        if not any(len(part) == 1 for part in parts) and "\u00ad" not in raw:
+            continue
+        # Do not repair just part of a longer spelling chain, e.g. P-O-L-X.
+        start, end = match.span()
+        if re.search(r"[A-Za-z][\u2010\u2011-]$", text[max(0, start - 2):start]) or re.match(
+            r"[\u2010\u2011-][A-Za-z]", text[end:end + 2],
+        ):
+            continue
+        key = "".join(parts).casefold()
+        if key in entries:
+            yield start, end, entries[key]
+
+
+def _merge_matches(
+    exact: Iterator[tuple[int, int, str]], fragmented: Iterator[tuple[int, int, str]],
+) -> Iterator[tuple[int, int, str]]:
+    # Both streams use source offsets. An overlapping explicit lexicon match
+    # wins, including a genuine hyphenated name or approved alias.
+    fragment = next(fragmented, None)
+    end = 0
+    for match in exact:
+        while fragment is not None and fragment[1] <= match[0]:
+            if fragment[0] >= end:
+                yield fragment
+                end = fragment[1]
+            fragment = next(fragmented, None)
+        yield match
+        end = match[1]
+    while fragment is not None:
+        if fragment[0] >= end:
+            yield fragment
+            end = fragment[1]
+        fragment = next(fragmented, None)
 
 
 def _is_mark(char: str) -> bool:
@@ -407,7 +501,7 @@ def _verified_variants(
             or canonical not in approved
         ):
             raise _variant_error(path, f"{spelling!r} must bind both cast display names and an explicit ancestor entry")
-        result[key] = approved[canonical]
+        result[key] = _speakable(cast[ancestor][record["ancestor_owner"]], approved[canonical])
     return result
 
 

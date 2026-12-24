@@ -484,3 +484,26 @@ def test_apply_staged_line_must_match_the_ledger(tmp_path: Path) -> None:
         nc._sha256(project / "audio" / f".lines_{s0['chapter']}" / s0["line"])
         == s0["on_disk"]["sha256"]
     )
+
+
+def test_rebind_narrator_refuses_while_the_breeze_narrator_is_in_place(
+    tmp_path: Path,
+) -> None:
+    project, work, _ = _prepared(tmp_path)
+    # staged Kore lines exist, but the project still carries the Breeze narrator
+    with pytest.raises(nc.ConformanceError, match="narrator identity NOT 100%"):
+        nc.rebind_narrator(project, work)
+
+
+def test_apply_records_the_narrator_rebind_in_its_receipt(tmp_path: Path) -> None:
+    project, work, _ = _prepared(tmp_path)
+    receipt = nc.apply(
+        project,
+        source=tmp_path / "book.epub",
+        work=work,
+        display_author=None,
+        resume=False,
+    )
+    # a project without a casting plan is not covered by the audio-binding
+    # guard, so there is nothing to rebind; the key is always recorded
+    assert receipt["rebound_voice_fingerprints"] == {}

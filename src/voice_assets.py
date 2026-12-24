@@ -153,21 +153,7 @@ def require_audio_binding(project: Path, directory: Path, engine: str) -> None:
     if require_current_descriptions(project) is None:
         return
     require_materialized_voices(project, engine)
-    voices = json.loads((project / "voices.json").read_text(encoding="utf-8"))
-    mapping = reference_manifest(project, "kokoro") if engine == "kokoro" else {}
-    current = {}
-    for character, voice in voices.items():
-        pinned = _pinned_kokoro_narrator(project, engine, character)
-        if pinned is not None:
-            spec = reference_manifest(project, engine).get(character, {})
-            inputs = {"engine": "kokoro", "voice": pinned, "speed": spec.get("speed", 1.0)}
-        elif engine == "kokoro":
-            spec = mapping[character]
-            inputs = {"engine": engine, "voice": spec["voice"], "speed": spec.get("speed", 1.0)}
-        else:
-            wav = project / "voices" / f"{character}.wav"
-            inputs = {"engine": engine, "description": voice["description"], "reference": hashlib.sha256(wav.read_bytes()).hexdigest()}
-        current[character] = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    current = voice_fingerprints(project, engine)
     path = directory / "voices_fingerprint.json"
     stored = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
     has_audio = any(directory.rglob("*.wav"))
@@ -179,3 +165,60 @@ def require_audio_binding(project: Path, directory: Path, engine: str) -> None:
             raise ValueError(f"voice inputs changed for {changed} with rendered audio in {directory}; archive and explicitly recast")
     directory.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({**(stored or {}), **current}, indent=2), encoding="utf-8")
+
+
+# ##################################################################
+# voice fingerprints
+# the exact synthesis inputs of each character's voice, as the audio-binding
+# guard records them: one sha256 per character (narrowed to `characters`)
+def voice_fingerprints(project: Path, engine: str, characters: set[str] | None = None) -> dict[str, str]:
+    voices = json.loads((project / "voices.json").read_text(encoding="utf-8"))
+    mapping = reference_manifest(project, "kokoro") if engine == "kokoro" else {}
+    current = {}
+    for character, voice in voices.items():
+        if characters is not None and character not in characters:
+            continue
+        pinned = _pinned_kokoro_narrator(project, engine, character)
+        if pinned is not None:
+            spec = reference_manifest(project, engine).get(character, {})
+            inputs = {"engine": "kokoro", "voice": pinned, "speed": spec.get("speed", 1.0)}
+        elif engine == "kokoro":
+            spec = mapping[character]
+            inputs = {"engine": engine, "voice": spec["voice"], "speed": spec.get("speed", 1.0)}
+        else:
+            wav = project / "voices" / f"{character}.wav"
+            inputs = {"engine": engine, "description": voice["description"], "reference": hashlib.sha256(wav.read_bytes()).hexdigest()}
+        current[character] = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    return current
+
+
+# ##################################################################
+# rebind voice fingerprints
+# The explicit-recast half of the audio-binding guard. After a caller has
+# PROVEN that every rendered line of `characters` was produced from the
+# character's current inputs (narrator conformance verifies 100% Kore
+# identity line by line first), record those inputs so the ordinary resume
+# reuses the recast audio. Every other character's binding is left exactly as
+# it was, so any other changed voice still refuses. Returns
+# {character: (previous fingerprint or None, new fingerprint)}; a project the
+# guard does not cover (no casting plan) needs no binding and returns {}.
+def rebind_voice_fingerprints(
+    project: Path, directory: Path, engine: str, characters: set[str]
+) -> dict[str, tuple[str | None, str]]:
+    if require_current_descriptions(project) is None:
+        return {}
+    voices = json.loads((project / "voices.json").read_text(encoding="utf-8"))
+    unknown = sorted(set(characters) - set(voices))
+    if unknown:
+        raise ValueError(f"cannot rebind unknown voice identities {unknown} in {project}")
+    require_materialized_voices(project, engine, set(characters))
+    current = voice_fingerprints(project, engine, set(characters))
+    path = directory / "voices_fingerprint.json"
+    if not path.is_file():
+        raise ValueError(f"no voices_fingerprint.json in {directory}; unbound audio cannot be rebound")
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    changes = {character: (stored.get(character), current[character]) for character in sorted(characters)}
+    partial = path.with_suffix(".json.partial")
+    partial.write_text(json.dumps({**stored, **current}, indent=2), encoding="utf-8")
+    partial.replace(path)
+    return changes

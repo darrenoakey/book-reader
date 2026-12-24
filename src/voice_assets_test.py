@@ -143,3 +143,80 @@ def test_job_seniority_is_not_elderly_voice_age() -> None:
     profile = {"gender": "female", "age_band": "adult", "accent": "American English"}
     assert description_violations("An American woman in her thirties with the assured delivery of a senior architect.", profile) == []
     assert description_violations("An adult American female voice, elderly and wavering.", profile)
+
+
+# ##################################################################
+# narrator recast fixture
+# A Breeze-cast book whose narrator and one character have bound, rendered
+# audio, as a finished render leaves it (real voiced reference clips).
+def narrated_project_at(path: Path) -> Path:
+    characters = {
+        "a": {"name": "A", "bio": "An American woman in her thirties."},
+        "narrator": {"name": "Narrator", "bio": "The reading voice."},
+    }
+    profile = {"gender": "female", "age_band": "adult", "accent": "American English", "vocal_size": "unknown", "approx_age": "34", "distinct_from": [], "evidence": []}
+    plan = {"fingerprint": plan_fingerprint(characters, {}), "characters": {"a": profile, "narrator": dict(profile)}, "cohorts": []}
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "characters.json").write_text(json.dumps(characters))
+    (path / "cast_plan.json").write_text(json.dumps(plan))
+    (path / "voices.json").write_text(json.dumps({"a": {"description": DESCRIPTION}, "narrator": {"description": DESCRIPTION}}))
+    write_plan_sidecar(path, plan["fingerprint"], SIDECAR_VOICES)
+    for character in ("a", "narrator"):
+        voiced_wav(path / "voices" / f"{character}.wav", 220.0, rate=24000)
+        remember_reference(path, "breeze", character, DESCRIPTION)
+    require_audio_binding(path, path / "audio", "breeze")
+    (path / "audio" / ".lines_01-one").mkdir(parents=True)
+    (path / "audio" / ".lines_01-one" / "00000.wav").write_bytes(bytes(200))
+    return path
+
+
+def _recast_narrator_to_kore(project: Path) -> None:
+    from src.narrator_stock import pin
+
+    manifest = json.loads((project / "breeze_voices.json").read_text())
+    manifest["narrator"] = {"kokoro_voice": "af_kore", "speed": 1.0, "description": DESCRIPTION}
+    (project / "breeze_voices.json").write_text(json.dumps(manifest))
+    pin(project, "af_kore")
+
+
+def test_recast_narrator_refuses_until_explicitly_rebound(tmp_path: Path) -> None:
+    from src.voice_assets import rebind_voice_fingerprints
+
+    project = narrated_project_at(tmp_path / "project")
+    audio = project / "audio"
+    before = json.loads((audio / "voices_fingerprint.json").read_text())
+    _recast_narrator_to_kore(project)
+    # the ordinary resume refuses the swapped narrator exactly as the Weyrs render did
+    with pytest.raises(ValueError, match=r"voice inputs changed for \['narrator'\]"):
+        require_audio_binding(project, audio, "breeze")
+    changes = rebind_voice_fingerprints(project, audio, "breeze", {"narrator"})
+    after = json.loads((audio / "voices_fingerprint.json").read_text())
+    assert set(changes) == {"narrator"} and changes["narrator"][0] == before["narrator"]
+    assert after["narrator"] == changes["narrator"][1] != before["narrator"]
+    assert after["a"] == before["a"]  # every other binding untouched
+    require_audio_binding(project, audio, "breeze")  # now resumable
+
+
+def test_rebind_covers_only_the_named_voice(tmp_path: Path) -> None:
+    from src.voice_assets import rebind_voice_fingerprints
+
+    project = narrated_project_at(tmp_path / "project")
+    audio = project / "audio"
+    _recast_narrator_to_kore(project)
+    voiced_wav(project / "voices" / "a.wav", 230.0, rate=24000)
+    remember_reference(project, "breeze", "a", DESCRIPTION)
+    rebind_voice_fingerprints(project, audio, "breeze", {"narrator"})
+    # a's changed reference was never proven, so its rendered audio still refuses
+    with pytest.raises(ValueError, match=r"voice inputs changed for \['a'\]"):
+        require_audio_binding(project, audio, "breeze")
+
+
+def test_rebind_refuses_unknown_voices_and_unbound_audio(tmp_path: Path) -> None:
+    from src.voice_assets import rebind_voice_fingerprints
+
+    project = narrated_project_at(tmp_path / "project")
+    with pytest.raises(ValueError, match="unknown voice identities"):
+        rebind_voice_fingerprints(project, project / "audio", "breeze", {"stranger"})
+    (project / "audio" / "voices_fingerprint.json").unlink()
+    with pytest.raises(ValueError, match="unbound audio cannot be rebound"):
+        rebind_voice_fingerprints(project, project / "audio", "breeze", {"narrator"})

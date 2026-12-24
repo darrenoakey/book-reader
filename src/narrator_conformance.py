@@ -473,6 +473,11 @@ def apply(
         stale.unlink()
     for stale in (project / "audio").glob("*.timeline.pending.kore-*"):
         stale.unlink()
+    # 8. the narrator was explicitly recast: prove 100% Kore identity line by
+    #    line, then record the narrator's new synthesis inputs so the ordinary
+    #    resume's audio-binding guard reuses the recast lines (every other
+    #    voice binding untouched, so any other changed voice still refuses)
+    rebound = rebind_narrator(project, work)
     receipt = {
         "format": "narrator-conformance-apply-v1",
         "project": str(project),
@@ -483,6 +488,7 @@ def apply(
         "chapters_marked_pending": len(
             list((project / "audio").glob("*.timeline.pending"))
         ),
+        "rebound_voice_fingerprints": rebound,
         "applied": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     (project / "narrator_conformance_apply_receipt.json").write_text(
@@ -506,10 +512,38 @@ def apply(
 
 
 # ##################################################################
+# rebind narrator
+# only after verify proves every narrator line in the project is the ledger's
+# Kore render: record the pinned Kore narrator's inputs in the audio binding.
+# Also the recovery for a project applied before apply did this itself.
+def rebind_narrator(project: Path, work: Path) -> dict:
+    from src.narrator_stock import pinned
+    from src.tts_engine import engine_name
+    from src.voice_assets import rebind_voice_fingerprints
+
+    project = Path(project)
+    report = verify(project, work)
+    if pinned(project) != report["stock_voice"]:
+        raise ConformanceError(
+            f"narrator pin {pinned(project)!r} is not the verified Kore voice {report['stock_voice']!r}"
+        )
+    changes = rebind_voice_fingerprints(
+        project, project / "audio", engine_name(project), {NARRATOR}
+    )
+    return {
+        character: {"before": before, "after": after}
+        for character, (before, after) in changes.items()
+    }
+
+
+# ##################################################################
 # entry point
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="narrator-conformance")
-    parser.add_argument("command", choices=("plan", "synthesize", "verify", "apply"))
+    parser.add_argument(
+        "command",
+        choices=("plan", "synthesize", "verify", "apply", "rebind-fingerprint"),
+    )
     parser.add_argument("--project", required=True)
     parser.add_argument(
         "--work",
@@ -537,6 +571,12 @@ def main(argv: list[str] | None = None) -> int:
             report = verify(project, work)
             print(
                 f"  narrator identity 100%: {report['kore']}/{report['narrator_segments']} Kokoro {report['stock_voice']}"
+            )
+        elif args.command == "rebind-fingerprint":
+            require_boundary(project)
+            rebound = rebind_narrator(project, work)
+            print(
+                f"  narrator audio binding rebound to the verified Kore inputs: {json.dumps(rebound)}"
             )
         else:
             if not args.source:

@@ -303,8 +303,8 @@ def _fragment_pattern(entries: dict[str, str]) -> re.Pattern | None:
     if not names:
         return None
     gap = f"(?:{_FRAGMENT_GAP})?"
-    # Skip ordinary intact words; a gap must begin within this name. Case is
-    # checked below using the source text, not a global casefold.
+    # Skip ordinary intact words; a gap must begin within this name. Matching
+    # ignores case (OCR drop caps lose it); _fragment_matches rejects prose.
     variants = "|".join(gap.join(name) for name in names)
     return re.compile(rf"(?<![\w’']) (?=[A-Za-z]+{_FRAGMENT_GAP}) (?:{variants}) (?![\w])", re.IGNORECASE | re.VERBOSE)
 
@@ -322,6 +322,15 @@ def _fragment_matches(
         separators = _FRAGMENT_SPLIT.findall(raw)
         if all(sep.isspace() for sep in separators) and (
             parts[0] in {"A", "a", "I", "i"} or not any(len(part) == 1 for part in parts)
+        ):
+            continue
+        # A spaced one-letter English word beside a real word is prose, wherever
+        # it sits: Dragonsdawn's "much less a trace" is not the name Lessa. A
+        # name spaced out letter by letter (every part a single letter) stays.
+        if (
+            all(sep.isspace() for sep in separators)
+            and any(part in {"a", "A", "I"} for part in parts)
+            and any(len(part) > 1 for part in parts)
         ):
             continue
         # A typographic dash is ambiguous without a singleton (unless it is a

@@ -970,3 +970,22 @@ def test_fragment_repair_reuses_only_unchanged_cached_audio(tmp_path: Path) -> N
         write_line_wav(job["output_path"], b"\x01\x00" * 200, params, job)
     _, _, new_jobs, _ = plan_chapter(*project_audio, pronunciation=repaired)
     assert [job["text"] for job in new_jobs] == ["Pohl arrived."]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Dragonsdawn ch.10 prose: a word plus the article "a" is not the name Lessa
+        ("much less a trace of it", "much less a trace of it"),
+        ("Less a dragon than a lizard.", "Less a dragon than a lizard."),
+        ("past the manor a mile away", "past the manor a mile away"),
+        # genuine damage to the same names is still repaired
+        ("L essa smiled.", "LESS-uh smiled."),
+        ("L e s s a smiled.", "LESS-uh smiled."),
+        ("Les\u00adsa smiled.", "LESS-uh smiled."),
+        ("Mano\u00adra waited.", "muh-NOR-uh waited."),
+    ],
+)
+def test_fragment_repair_leaves_article_prose_alone(tmp_path: Path, text: str, expected: str) -> None:
+    write_lexicon(tmp_path, {"Lessa": "LESS-uh", "Manora": "muh-NOR-uh"})
+    assert pronounce_text(text, tmp_path) == expected

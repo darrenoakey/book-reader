@@ -298,3 +298,74 @@ def test_classify_is_content() -> None:
         "his way toward the kitchen. 'Hello,' said Mary, emerging from the shadows."
     )
     assert asyncio.run(classify_is_content(chapter_text, "chapter1.xhtml"))
+
+
+# ##################################################################
+# cover named by href, with an id="cover" XHTML cover page
+# the real shape of All the Weyrs of Pern's EPUB: <meta name="cover"> gives the
+# image's href instead of its id, and the manifest also holds cover.xhtml with
+# id="cover". The extracted cover must be the JPEG, never the XHTML page.
+def create_epub_with_href_cover_meta(path: Path, cover_jpeg: Path) -> None:
+    import zipfile
+
+    opf = """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">href-cover-test</dc:identifier>
+    <dc:title>Href Cover Test</dc:title>
+    <dc:language>en</dc:language>
+    <meta name="cover" content="images/cover.jpg" />
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml" />
+    <item id="cover.jpg" href="images/cover.jpg" media-type="image/jpeg" />
+    <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml" />
+    <item id="section1" href="section1.xhtml" media-type="application/xhtml+xml" />
+  </manifest>
+  <spine toc="ncx"><itemref idref="cover" /><itemref idref="section1" /></spine>
+</package>"""
+    ncx = """<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head></head>
+<docTitle><text>Href Cover Test</text></docTitle><navMap><navPoint id="n1" playOrder="1">
+<navLabel><text>One</text></navLabel><content src="section1.xhtml" /></navPoint></navMap></ncx>"""
+    page = '<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body>{}</body></html>'
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/Content.opf" media-type="application/oebps-package+xml"/>'
+            "</rootfiles></container>",
+        )
+        z.writestr("OEBPS/Content.opf", opf)
+        z.writestr("OEBPS/toc.ncx", ncx)
+        z.writestr("OEBPS/images/cover.jpg", cover_jpeg.read_bytes())
+        z.writestr("OEBPS/cover.xhtml", page.format('<img src="images/cover.jpg" alt="cover"/>'))
+        z.writestr("OEBPS/section1.xhtml", page.format("<p>Text.</p>"))
+
+
+def test_extract_cover_image_follows_href_cover_meta_not_cover_page() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        cover_jpeg = tmpdir / "source_cover.jpeg"
+        create_test_jpeg(cover_jpeg)
+        epub_path = tmpdir / "href.epub"
+        create_epub_with_href_cover_meta(epub_path, cover_jpeg)
+        book = epub.read_epub(str(epub_path))
+        result = extract_cover_image(book, tmpdir / "output")
+        assert result is not None and result.name == "cover.jpeg"
+        assert result.read_bytes() == cover_jpeg.read_bytes()
+
+
+def test_extract_cover_image_never_writes_a_non_image_cover() -> None:
+    from src.epub_extract import find_cover_image_item
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        epub_path = tmpdir / "no-image.epub"
+        create_test_epub(epub_path)
+        book = epub.read_epub(str(epub_path))
+        page = epub.EpubHtml(uid="cover", file_name="cover.xhtml", content="<html><body/></html>")
+        book.add_item(page)
+        assert find_cover_image_item(book) is None
+        assert extract_cover_image(book, tmpdir / "output") is None

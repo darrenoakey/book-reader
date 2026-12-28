@@ -201,6 +201,40 @@ def write_chapters(output_dir: Path, title: str, author: str, chapters: list[Cha
 
 
 # ##################################################################
+# find cover image item
+# the EPUB's cover IMAGE, never its cover page. An OPF <meta name="cover">
+# names the image by manifest id, but many real EPUBs give its href instead
+# ("images/cover.jpg"); when nothing matched, the old id="cover" fallback
+# picked cover.xhtml and wrote an XHTML page as cover.jpeg (All the Weyrs of
+# Pern). Every candidate must be an image item.
+def _is_image_item(item) -> bool:
+    media_type = (getattr(item, "media_type", "") or "").lower()
+    return media_type.startswith("image/")
+
+
+def find_cover_image_item(book: epub.EpubBook):
+    for item in book.get_items_of_type(ebooklib.ITEM_COVER):
+        if _is_image_item(item):
+            return item
+    by_href = {item.get_name(): item for item in book.get_items() if _is_image_item(item)}
+    for _, attributes in book.get_metadata("OPF", "cover"):
+        reference = (attributes or {}).get("content", "")
+        item = book.get_item_with_id(reference)
+        if item is not None and _is_image_item(item):
+            return item
+        if reference in by_href:
+            return by_href[reference]
+    for item_id in ("cover", "cover-image"):
+        item = book.get_item_with_id(item_id)
+        if item is not None and _is_image_item(item):
+            return item
+    for item in book.get_items_of_type(ebooklib.ITEM_IMAGE):
+        if "cover" in Path(item.get_name()).stem.lower():
+            return item
+    return None
+
+
+# ##################################################################
 # extract cover image
 # find and save the cover image from an epub
 def extract_cover_image(book: epub.EpubBook, output_dir: Path) -> Path | None:
@@ -209,20 +243,7 @@ def extract_cover_image(book: epub.EpubBook, output_dir: Path) -> Path | None:
         existing = output_dir / f"cover.{ext}"
         if existing.exists():
             return existing
-    cover_item = None
-    for item in book.get_items_of_type(ebooklib.ITEM_COVER):
-        cover_item = item
-        break
-    if cover_item is None:
-        cover_item = book.get_item_with_id("cover")
-    if cover_item is None:
-        cover_item = book.get_item_with_id("cover-image")
-    if cover_item is None:
-        for item in book.get_items_of_type(ebooklib.ITEM_IMAGE):
-            name = Path(item.get_name()).stem.lower()
-            if "cover" in name:
-                cover_item = item
-                break
+    cover_item = find_cover_image_item(book)
     if cover_item is None:
         return None
     content = cover_item.get_content()

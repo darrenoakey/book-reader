@@ -2,16 +2,20 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import ebooklib
+import pytest
 from ebooklib import epub
 
 from src.epub_extract import (
     classify_is_content,
+    collect_candidates,
     extract_chapters,
     extract_cover_image,
     extract_epub,
     html_to_text,
     is_substantial_item,
     normalize_name,
+    section_headings,
 )
 
 
@@ -146,6 +150,19 @@ def test_html_to_text() -> None:
     assert "\n\n" in text
 
 
+def test_html_to_text_does_not_duplicate_nested_div_paragraphs() -> None:
+    html = (
+        "<html><body>"
+        '<div class="chapter"><h1>Part One</h1>'
+        "<p>Unique opening line.</p><p>Unique closing line.</p>"
+        "</div></body></html>"
+    )
+    text = html_to_text(html)
+    assert text.count("Part One") == 1
+    assert text.count("Unique opening line.") == 1
+    assert text.count("Unique closing line.") == 1
+
+
 # ##################################################################
 # test extract chapters
 # verify chapter extraction from epub
@@ -271,6 +288,53 @@ def test_extract_epub_with_cover() -> None:
 
 
 # ##################################################################
+# test reading order
+# a manifest listed in another order (as Calibre writes it) must not reorder
+# the chapters, and a section only the spine places first must come first
+def _shuffled_epub(path: Path) -> None:
+    book = epub.EpubBook()
+    book.set_identifier("spine-order")
+    book.set_title("Spine Order")
+    book.set_language("en")
+    names = ("opening", "part_one", "part_two", "part_three")
+    items = {}
+    for name in names:
+        item = epub.EpubHtml(title=name, file_name=f"{name}.xhtml", lang="en", uid=name)
+        item.content = f"<html><body><h2>{name}</h2><p>{(name + ' story text ') * 60}</p></body></html>"
+        items[name] = item
+    for name in ("part_two", "part_three", "part_one", "opening"):
+        book.add_item(items[name])
+    book.add_item(epub.EpubNcx())
+    book.spine = [items[name] for name in names]
+    epub.write_epub(str(path), book)
+
+
+def test_candidates_follow_spine_not_manifest() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "shuffled.epub"
+        _shuffled_epub(path)
+        book = epub.read_epub(str(path))
+        manifest = [i.get_name() for i in book.get_items_of_type(ebooklib.ITEM_DOCUMENT)]
+        assert manifest[0] != "opening.xhtml"
+        assert [c["title"] for c in collect_candidates(book)] == ["opening", "part_one", "part_two", "part_three"]
+
+
+def test_spine_naming_a_missing_item_fails() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "shuffled.epub"
+        _shuffled_epub(path)
+        book = epub.read_epub(str(path))
+        book.spine.append(("absent", "yes"))
+        with pytest.raises(ValueError, match="absent"):
+            collect_candidates(book)
+
+
+def test_section_headings_lists_every_heading() -> None:
+    html = "<body><h2>INTRODUCTION</h2><p>x</p><h2>PROLOGUE <br/>old mines</h2><p>y</p></body>"
+    assert section_headings(html) == ["INTRODUCTION", "PROLOGUE old mines"]
+
+
+# ##################################################################
 # test is substantial item
 # verify size-based filtering works
 def test_is_substantial_item() -> None:
@@ -298,3 +362,18 @@ def test_classify_is_content() -> None:
         "his way toward the kitchen. 'Hello,' said Mary, emerging from the shadows."
     )
     assert asyncio.run(classify_is_content(chapter_text, "chapter1.xhtml"))
+
+
+# ##################################################################
+# test introduction with prologue
+# a file holding an introduction and then the prologue is story, not front matter
+def test_introduction_followed_by_prologue_is_content() -> None:
+    import asyncio
+
+    introduction = (
+        "INTRODUCTION\n\nLong ago, settlers crossed the gulf between stars to a green world they named Orrin. "
+        "They did not know of the red tide that returned every second century. Their descendants built "
+        "towers of stone and forgot the ships that brought them. "
+    )
+    text = introduction * 4 + "\n\nPROLOGUE\n\n" + "Marta ran down the mine road, calling for her brother. " * 300
+    assert asyncio.run(classify_is_content(text, "Section0005.xhtml", ["INTRODUCTION", "PROLOGUE - the mines", "AT A GATHER"]))

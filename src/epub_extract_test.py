@@ -12,6 +12,7 @@ from src.epub_extract import (
     extract_chapters,
     extract_cover_image,
     extract_epub,
+    has_story_after_heading,
     html_to_text,
     is_substantial_item,
     normalize_name,
@@ -365,15 +366,12 @@ def test_classify_is_content() -> None:
 
 
 # ##################################################################
-# test introduction with prologue
-# a file holding an introduction and then the prologue is story, not front matter
-def test_introduction_followed_by_prologue_is_content() -> None:
-    import asyncio
-
-    introduction = (
-        "INTRODUCTION\n\nLong ago, settlers crossed the gulf between stars to a green world they named Orrin. "
-        "They did not know of the red tide that returned every second century. Their descendants built "
-        "towers of stone and forgot the ships that brought them. "
-    )
-    text = introduction * 4 + "\n\nPROLOGUE\n\n" + "Marta ran down the mine road, calling for her brother. " * 300
-    assert asyncio.run(classify_is_content(text, "Section0005.xhtml", ["INTRODUCTION", "PROLOGUE - the mines", "AT A GATHER"]))
+# test story after heading
+# an introduction that runs on into the prologue is story on every run; an
+# introduction alone, or a contents list naming chapters, is not decided here
+def test_story_after_heading_is_deterministic() -> None:
+    prose = "<p>" + "Marta ran down the mine road, calling for her brother. " * 120 + "</p>"
+    assert has_story_after_heading(f"<body><h2>INTRODUCTION</h2>{prose}<h2>PROLOGUE <br/>the mines</h2>{prose}</body>")
+    assert not has_story_after_heading(f"<body><h2>INTRODUCTION</h2>{prose}</body>")
+    assert not has_story_after_heading("<body><h2>CONTENTS</h2><h3>Prologue</h3><h3>Chapter One</h3></body>")
+    assert not has_story_after_heading(f"<body><h2>ACKNOWLEDGEMENTS</h2>{prose}<h3>Partners and friends</h3>{prose}</body>")

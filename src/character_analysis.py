@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from src import relationships, role_aliases, voice_evidence
@@ -70,6 +71,29 @@ def parse_json_response_strict(text: str) -> dict:
     if not isinstance(parsed, dict):
         raise DataIssue("model_json_not_object", "model JSON is not an object", {"response": bounded(text)})
     return parsed
+
+
+# ##################################################################
+# ask until usable
+# one malformed reply must not cost a whole chapter its cast (Skies of Pern lost
+# four of eight sections to single bad windows): the same question is asked again
+# a bounded number of times, and only a persistent data problem is raised
+ANALYSIS_ATTEMPTS = 5
+
+
+async def ask_until_usable(
+    query: Callable[[str], Awaitable[str]], prompt: str, parse: Callable[[str], dict], attempts: int = ANALYSIS_ATTEMPTS
+) -> dict:
+    request = prompt
+    for attempt in range(1, attempts + 1):
+        try:
+            return parse(await query(request))
+        except DataIssue as issue:
+            if attempt == attempts:
+                raise
+            print(f"  character analysis reply {attempt} unusable ({issue.code}); re-asking", flush=True)
+            request = f"{prompt}\n\nYour previous reply was not one valid JSON object. Reply with the complete, valid JSON object only."
+    raise AssertionError("unreachable")
 
 
 # ##################################################################
@@ -178,7 +202,10 @@ Rules:
 Chapter {chapter_num} text:
 {text}"""
 
-    response = await query_haiku(prompt, cache_root)
+    return await ask_until_usable(lambda request: query_haiku(request, cache_root), prompt, _parse_analysis)
+
+
+def _parse_analysis(response: str) -> dict:
     parsed = parse_json_response_strict(response)
     if not isinstance(parsed.get("characters", {}), dict):
         raise DataIssue(

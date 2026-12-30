@@ -1,15 +1,21 @@
+import asyncio
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from src.character_analysis import (
     MAX_DEDUP_GROUP,
+    _parse_analysis,
     _raw_voice_items,
     analyze_characters_sync,
     apply_dedup_groups,
+    ask_until_usable,
     attach_voice_evidence,
     merge_character_info,
     parse_json_response,
 )
+from src.data_recovery import DataIssue
 
 
 # ##################################################################
@@ -116,6 +122,34 @@ John lowered his large frame into the chair, which creaked under his weight. He 
         assert "bio" in chars["narrator"]
         char_ids = [k for k in chars if k != "narrator"]
         assert len(char_ids) >= 1
+
+
+# ##################################################################
+# one malformed reply is asked again; a persistent one is raised, never dropped
+def test_malformed_analysis_reply_is_asked_again() -> None:
+    replies = iter(['{"characters": {"torlo": {"name": ', '{"characters": {"torlo": {"name": "Torlo"}}}'])
+    asked: list[str] = []
+
+    async def query(prompt: str) -> str:
+        asked.append(prompt)
+        return next(replies)
+
+    result = asyncio.run(ask_until_usable(query, "QUESTION", _parse_analysis))
+    assert result["characters"] == {"torlo": {"name": "Torlo"}}
+    assert asked[0] == "QUESTION"
+    assert asked[1].startswith("QUESTION") and len(asked) == 2
+
+
+def test_persistently_malformed_analysis_raises() -> None:
+    asked: list[str] = []
+
+    async def query(prompt: str) -> str:
+        asked.append(prompt)
+        return "no json here"
+
+    with pytest.raises(DataIssue):
+        asyncio.run(ask_until_usable(query, "QUESTION", _parse_analysis, attempts=3))
+    assert len(asked) == 3
 
 
 # ##################################################################

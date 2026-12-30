@@ -82,6 +82,27 @@ def section_headings(html_content: str, limit: int = 20) -> list[str]:
 
 
 # ##################################################################
+# has story after heading
+# A file can open with an introduction and go on to the prologue. The model
+# judges such a file by its opening and answers differently from run to run, so
+# a story heading followed by real prose decides it without asking. A contents
+# list also names chapters, but has no prose after the name.
+STORY_HEADING_RE = re.compile(r"^\W*(prologue|chapter|part|book)\b", re.IGNORECASE)
+MIN_STORY_CHARS = 5000
+
+
+def has_story_after_heading(html_content: str) -> bool:
+    soup = BeautifulSoup(html_content, "lxml")
+    for heading in soup.find_all(["h1", "h2", "h3", "h4"]):
+        if not STORY_HEADING_RE.match(heading.get_text(separator=" ", strip=True)):
+            continue
+        following = sum(len(text.strip()) for text in heading.find_all_next(string=True))
+        if following >= MIN_STORY_CHARS:
+            return True
+    return False
+
+
+# ##################################################################
 # is substantial item
 # check if an epub item has enough text to be a chapter
 def is_substantial_item(text: str) -> bool:
@@ -136,7 +157,7 @@ async def trim_non_content(candidates: list[dict]) -> list[dict]:
     consecutive = 0
     found_any = False
     for i in range(len(candidates)):
-        is_content = await _candidate_is_content(candidates[i])
+        is_content = has_story_after_heading(candidates[i].get("html", "")) or await _candidate_is_content(candidates[i])
         if is_content:
             if not found_any:
                 start = i

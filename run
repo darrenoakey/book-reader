@@ -348,8 +348,10 @@ def command_deploy(args: argparse.Namespace) -> int:
     if rc != 0:
         return rc
     subprocess.call(["auto", "-q", "restart", INSPECT_SERVICE])
-    # Measured bind time is about 2s; allow headroom when the machine is loaded.
-    return _report_health(12.0)
+    # Measured bind time is about 2s, but at a load average above 500 a healthy
+    # start took longer than 12s and rolled back a green release (2026-12-30).
+    # The probe returns as soon as the service answers; it still fails if it never does.
+    return _report_health(45.0)
 
 
 # ##################################################################

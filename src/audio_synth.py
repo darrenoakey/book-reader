@@ -18,8 +18,11 @@ from src.data_recovery import (
 from src.media_tools import ffmpeg
 from src.pronunciation import (
     MATCH_VERSION,
+    PREVIOUS_MATCH_VERSION,
+    PREVIOUS_RENDER_VERSION,
     RENDER_VERSION,
     Pronunciation,
+    normalize_uppercase_runs,
     resolve_pronunciation,
 )
 from src.render_headroom import require_render_headroom
@@ -104,6 +107,12 @@ def write_timeline(
             document["spoken_lexicon_sha256"] = spoken
     if any(meta.get("protected_narration") for meta in line_meta):
         document["protected_narration_version"] = PROTECTED_NARRATION_VERSION
+    if any(meta.get("speech_normalized") for meta in line_meta):
+        document["speech_render_version"] = RENDER_VERSION
+        document["speech_payload_sha256"] = _speech_payload_sha256(
+            (meta["speaker"], meta["text"], meta["synthesis_text"])
+            for meta in line_meta if "synthesis_text" in meta
+        )
     partial = timeline_path.with_suffix(".json.partial")
     partial.write_text(json.dumps(document, indent=2), encoding="utf-8")
     partial.replace(timeline_path)
@@ -169,7 +178,7 @@ def _legacy_narration_current(script: Path, timeline: dict, pronunciation: Pronu
             value = next(iter(entry.values()))
             if isinstance(value, dict) and "song" in value:
                 songs += 1
-            elif pronunciation.digest and isinstance(value, str):
+            elif (pronunciation.digest or pronunciation.fragmented_pattern) and isinstance(value, str):
                 legacy = split_long_text(value)
                 if len(legacy) > 1 and legacy != _narration_pieces(value, pronunciation):
                     return False
@@ -190,8 +199,12 @@ def _legacy_narration_current(script: Path, timeline: dict, pronunciation: Pronu
 # never speaks are absent, so correcting one name leaves every other chapter's
 # fingerprint alone. None when a chapter holds a song: its narration fallback
 # splits lyrics separately, so that chapter is simply rebuilt from cached lines.
-def spoken_lexicon(script: Path, pronunciation: Pronunciation) -> str | None:
-    digest = hashlib.sha256(f"{MATCH_VERSION}\0{RENDER_VERSION}\0".encode())
+def spoken_lexicon(
+    script: Path, pronunciation: Pronunciation, *, render_version: str = RENDER_VERSION,
+) -> str | None:
+    previous = render_version == PREVIOUS_RENDER_VERSION
+    match_version = PREVIOUS_MATCH_VERSION if previous else MATCH_VERSION
+    digest = hashlib.sha256(f"{match_version}\0{render_version}\0".encode())
     with script.open(encoding="utf-8") as handle:
         for raw in handle:
             try:
@@ -203,8 +216,61 @@ def spoken_lexicon(script: Path, pronunciation: Pronunciation) -> str | None:
                     return None
                 if isinstance(text, str):
                     used = [[text[start:end], said] for start, end, said in pronunciation.replacements(text)]
-                    digest.update(json.dumps(used).encode())
+                    substituted = pronunciation.substituted(text)
+                    normalized = normalize_uppercase_runs(substituted)
+                    if previous:
+                        # Old fingerprint could not attest global case repair.
+                        # Compare old replacement layout ONLY when current
+                        # final whole speech equals that substitution.
+                        if normalized != substituted:
+                            return None
+                        digest.update(json.dumps(used).encode())
+                    else:
+                        digest.update(json.dumps([used, normalized if normalized != substituted else None]).encode())
     return digest.hexdigest()
+
+
+def _speech_payload_sha256(rows: Iterable[tuple[str, str, str]]) -> str:
+    digest = hashlib.sha256(f"{MATCH_VERSION}\0{RENDER_VERSION}\0".encode())
+    for row in rows:
+        digest.update(json.dumps(row, ensure_ascii=False).encode())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _global_speech_current(script: Path, timeline: dict, pronunciation: Pronunciation) -> bool:
+    if pronunciation.digest:
+        return True  # versioned effective digest already enforced
+    changed = False
+    with script.open(encoding="utf-8") as handle:
+        for raw in handle:
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and len(entry) == 1:
+                value = next(iter(entry.values()))
+                if isinstance(value, str) and pronunciation.render(value) != value:
+                    changed = True
+    rows = []
+    lines = timeline.get("lines", ())
+    if isinstance(lines, list):
+        for line in lines:
+            if not isinstance(line, dict):
+                continue
+            speaker, text = line.get("speaker"), line.get("text")
+            # Actual sung assets are not TTS; only narration fallback.
+            if isinstance(speaker, str) and isinstance(text, str) and not speaker.endswith(" (song)"):
+                rendered = pronunciation.render(text)
+                changed |= rendered != text
+                rows.append((speaker, text, rendered))
+    if timeline.get("speech_render_version") is not None:
+        # Existing bound speech can become stale even if a cast-only name
+        # is removed and its new render is now unchanged.
+        return timeline.get("speech_render_version") == RENDER_VERSION and (
+            timeline.get("speech_payload_sha256") == _speech_payload_sha256(rows)
+        )
+    return not changed
 
 
 def _carry_unaffected_chapter(chapter_wav: Path, script: Path, pronunciation: Pronunciation) -> None:
@@ -219,10 +285,18 @@ def _carry_unaffected_chapter(chapter_wav: Path, script: Path, pronunciation: Pr
     if not isinstance(bound, dict) or bound.get("lexicon_digest", "") in ("", pronunciation.digest):
         return
     spoken = bound.get("spoken_lexicon_sha256")
-    if not spoken or spoken != spoken_lexicon(script, pronunciation):
+    current = spoken_lexicon(script, pronunciation)
+    if not spoken or current is None:
+        return
+    # Check current replacement inputs against the exact prior layout,
+    # NOT an old reconstruction of speech. Global case changes return
+    # no compatibility fingerprint, so they cannot be silently carried.
+    if spoken != current and spoken != spoken_lexicon(script, pronunciation, render_version=PREVIOUS_RENDER_VERSION):
         return
     partial = timeline.with_suffix(".json.partial")
-    partial.write_text(json.dumps({**bound, "lexicon_digest": pronunciation.digest}, indent=2), encoding="utf-8")
+    partial.write_text(json.dumps({
+        **bound, "lexicon_digest": pronunciation.digest, "spoken_lexicon_sha256": current,
+    }, indent=2), encoding="utf-8")
     partial.replace(timeline)
 
 
@@ -262,7 +336,10 @@ def _chapter_cache_current(
         return False
     return (
         isinstance(bound, dict) and bound.get("lexicon_digest", "") == digest
-        and (script is None or pronunciation is None or _legacy_narration_current(script, bound, pronunciation))
+        and (script is None or pronunciation is None or (
+            _legacy_narration_current(script, bound, pronunciation)
+            and _global_speech_current(script, bound, pronunciation)
+        ))
     )
 
 
@@ -274,11 +351,12 @@ def _publish_chapter(
     pending = chapter_wav.with_suffix(".timeline.pending")
     timeline = chapter_wav.with_suffix(".timeline.json")
     protected = any(meta.get("protected_narration") for meta in line_meta)
-    if not (digest or protected) and chapter_wav.is_file() and not (timeline.exists() or pending.exists()):
+    normalized = any(meta.get("speech_normalized") for meta in line_meta)
+    if not (digest or protected or normalized) and chapter_wav.is_file() and not (timeline.exists() or pending.exists()):
         # Same legacy behavior: recover timings without replacing finished audio.
         write_timeline(chapter_wav, line_meta)
         return
-    bound = bool(digest or protected or pending.exists())
+    bound = bool(digest or protected or normalized or pending.exists())
     if not bound and timeline.is_file():
         # A stale receipt can also be caused by removing the last lexicon.
         bound = not _chapter_cache_current(chapter_wav, digest)
@@ -478,14 +556,16 @@ def _plan_song_fallback(
     for piece in _narration_pieces(lyrics, pronunciation):
         line_path = work_dir / f"{sub_idx:05d}.wav"
         line_paths.append(line_path)
+        rendered = pronunciation.render(piece)
         line_meta.append({
             "index": sub_idx, "speaker": speaker, "text": piece, "path": line_path,
             "protected_narration": True,
+            "speech_normalized": rendered != piece, "synthesis_text": rendered,
         })
         sub_idx += 1
         job = {
             "speaker": speaker,
-            "text": pronunciation.render(piece),
+            "text": rendered,
             "output_path": line_path,
             "display_text": piece,
             "lexicon_digest": pronunciation.digest,
@@ -598,13 +678,16 @@ def plan_chapter(
             protected = pieces != split_long_text(text)
             for piece in pieces:
                 line_path = work_dir / f"{sub_idx:05d}.wav"
+                rendered = pronunciation.render(piece)
                 job = {
                     "speaker": speaker,
-                    "text": pronunciation.render(piece),
+                    "text": rendered,
                     "output_path": line_path,
                     "display_text": piece,
                     "lexicon_digest": lex_digest,
                 }
+                if rendered != piece and not lex_digest:
+                    job["require_provenance"] = True
                 if after_song:
                     # A sung asset and its narration fallback can take different
                     # numbers of slots. Never accept position-only hits after it.
@@ -625,9 +708,12 @@ def plan_chapter(
                     os.link(legacy_path, line_path)
                     cached = line_job_cached(job)
                 line_paths.append(line_path)
-                meta = {"index": sub_idx, "speaker": speaker, "text": piece, "path": line_path}
+                meta = {"index": sub_idx, "speaker": speaker, "text": piece, "path": line_path,
+                        "synthesis_text": rendered}
                 if protected:
                     meta["protected_narration"] = True
+                if rendered != piece:
+                    meta["speech_normalized"] = True
                 line_meta.append(meta)
                 sub_idx += 1
                 if not cached:

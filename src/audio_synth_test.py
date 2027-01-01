@@ -242,7 +242,7 @@ time.sleep(3600)
     assert [j["output_path"] for j in jobs] == line_paths[1:]
     bound = _json.loads(line_paths[0].with_suffix(".json").read_text(encoding="utf-8"))
     assert bound["display_text"] == line
-    assert bound["synthesis_text"] == "MEH-nol-lee sang a ballad for the weyr."
+    assert bound["synthesis_text"] == "meh-nol-lee sang a ballad for the weyr."
     assert bound["speaker"] == "narrator"
     assert bound["lexicon_digest"]
 
@@ -435,12 +435,12 @@ def test_one_name_correction_rebuilds_only_the_chapter_that_speaks_it(tmp_path, 
     assert run() == first and spoken == []
     lexicon(book, {"Qevrin": "KEV-rin", "Talsa": "tal-SAY"})
     corrected = run()
-    assert spoken == ["tal-SAY spoke."]
+    assert spoken == ["tal-say spoke."]
     assert corrected[0] == first[0] and corrected[2] == first[2] and corrected[1][1] != first[1][1]
     assert audio_synth.pronunciation_cache_current(book)
     # a newly covered name reaches a chapter that had no entries before
     lexicon(book, {"Qevrin": "KEV-rin", "Talsa": "tal-SAY", "Nobody": "NOH-bod-ee"})
-    assert run()[:2] == corrected[:2] and spoken == ["NOH-bod-ee spoke."]
+    assert run()[:2] == corrected[:2] and spoken == ["noh-bod-ee spoke."]
 
 
 def test_chapter_with_a_song_is_never_carried_over(tmp_path) -> None:

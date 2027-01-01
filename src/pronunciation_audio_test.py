@@ -63,7 +63,7 @@ def test_split_protects_original_mark_and_whitespace_and_refreshes_only_affected
 
     _, paths, jobs, meta = plan_chapter(script, audio, tmp_path / "voices", {"narrator"})
     assert len(jobs) > 1
-    assert sum(job["text"].count("Doctor KEV-rin") for job in jobs) == 1
+    assert sum(job["text"].count("Doctor kev-rin") for job in jobs) == 1
     assert "Dr.\tＱevri\u0301n" in meta[0]["text"]
     assert " ".join(item["text"] for item in meta) == text
     for job in jobs:
@@ -115,7 +115,7 @@ def test_song_fallback_uses_scoped_line_and_chapter_bindings(tmp_path: Path, wit
 
     paths, meta, jobs = plan()
     assert paths == [cached_wav]
-    assert [job["text"] for job in jobs] == ["Doctor KEV-rin sings." if with_lexicon else lyrics]
+    assert [job["text"] for job in jobs] == ["Doctor kev-rin sings." if with_lexicon else lyrics]
     assert meta[0]["text"] == jobs[0]["display_text"] == lyrics
     # Regeneration must not modify a sung original even if the line WAV was
     # previously a hard link to a canonical music asset.
@@ -134,7 +134,7 @@ def test_song_fallback_uses_scoped_line_and_chapter_bindings(tmp_path: Path, wit
     if with_lexicon:
         _lexicon(tmp_path, {"Dr. Qevrin": "Doctor KEH-vrin"})
         assert not pronunciation_cache_current(tmp_path)
-        assert plan()[2][0]["text"] == "Doctor KEH-vrin sings."
+        assert plan()[2][0]["text"] == "Doctor keh-vrin sings."
     # Matching metadata cannot bless independently replaced WAV bytes.
     replacement = tmp_path / "replacement.wav"
     _wav(replacement, 7200)
@@ -158,7 +158,7 @@ def test_respelling_invalidates_legacy_m4b_and_never_consumes_unbound_announceme
     sidecar.write_text(json.dumps(raw))
     expected = _announcement_plan("Qevrin", [chapter], pronunciation)[announce]
     assert expected["text"] == raw["text"]
-    assert expected["synthesis_text"] == "KEV-rin. Chapter."
+    assert expected["synthesis_text"] == "kev-rin. Chapter."
     assert not _announce_cache_valid(announce, expected)
 
     # Seed the real legacy receipt shape and a cached export. An old receipt
@@ -218,3 +218,18 @@ def test_unaffected_authored_m4b_keeps_existing_cache(tmp_path: Path) -> None:
     before = [(_sha(path), path.stat().st_mtime_ns) for path in paths]
     assert assemble_m4b(tmp_path, "No matching names", "Author") == m4b
     assert [(_sha(path), path.stat().st_mtime_ns) for path in paths] == before
+
+def test_unchanged_announcement_receipt_keeps_verified_wave_across_digest(tmp_path: Path) -> None:
+    from src.m4b_assemble import _announce_cache_valid, _announce_identity
+    announce = tmp_path / "01-chapter.announce.wav"
+    _wav(announce)
+    _lexicon(tmp_path, {"Lambda": "Lam-da", "Jaxom": "JAX-om"})
+    current = resolve_pronunciation(tmp_path)
+    unchanged = _announce_identity("Lambda. Chapter.", current)
+    changed = _announce_identity("Jaxom. Chapter.", current)
+    sidecar = announce.with_suffix(".json")
+    sidecar.write_text(json.dumps({**unchanged, "lexicon_digest": "a"*64, "wav_sha256": _sha(announce)}))
+    assert _announce_cache_valid(announce, unchanged)
+    sidecar.write_text(json.dumps({**changed, "synthesis_text": "JAX-om. Chapter.",
+                                  "lexicon_digest": "a"*64, "wav_sha256": _sha(announce)}))
+    assert not _announce_cache_valid(announce, changed)

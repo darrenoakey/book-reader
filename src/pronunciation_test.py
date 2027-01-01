@@ -97,7 +97,7 @@ def test_pronounce_text_applies_respelling_only_to_matching_names() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
         write_lexicon(project, {"Menolly": "MEH-nol-lee"})
-        assert pronounce_text("Menolly sang.", project) == "MEH-nol-lee sang."
+        assert pronounce_text("Menolly sang.", project) == "meh-nol-lee sang."
         # unmatched text and substring lookalikes are untouched
         assert pronounce_text("The menollyfish swam.", project) == "The menollyfish swam."
         assert pronounce_text("No names here.", project) == "No names here."
@@ -107,35 +107,35 @@ def test_pronounce_text_curly_apostrophe_variant_uses_same_entry() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
         write_lexicon(project, {"T'gellan": "teh-GEL-an"})
-        assert pronounce_text("T'gellan spoke.", project) == "teh-GEL-an spoke."
-        assert pronounce_text("T\u2019gellan spoke.", project) == "teh-GEL-an spoke."
+        assert pronounce_text("T'gellan spoke.", project) == "teh-gel-an spoke."
+        assert pronounce_text("T\u2019gellan spoke.", project) == "teh-gel-an spoke."
 
 
 def test_pronounce_text_possessives_keep_suffix_outside_replacement() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
         write_lexicon(project, {"Menolly": "MEH-nol-lee", "T'gellan": "teh-GEL-an"})
-        assert pronounce_text("Menolly's dragon.", project) == "MEH-nol-lee's dragon."
-        assert pronounce_text("Menolly\u2019s dragon.", project) == "MEH-nol-lee\u2019s dragon."
-        assert pronounce_text("T'gellan's dragon.", project) == "teh-GEL-an's dragon."
-        assert pronounce_text("T\u2019gellan\u2019s dragon.", project) == "teh-GEL-an\u2019s dragon."
+        assert pronounce_text("Menolly's dragon.", project) == "meh-nol-lee's dragon."
+        assert pronounce_text("Menolly\u2019s dragon.", project) == "meh-nol-lee\u2019s dragon."
+        assert pronounce_text("T'gellan's dragon.", project) == "teh-gel-an's dragon."
+        assert pronounce_text("T\u2019gellan\u2019s dragon.", project) == "teh-gel-an\u2019s dragon."
 
 
 @pytest.mark.parametrize(
     ("entries", "source", "expected"),
     [
-        ({"Straße": "ROAD", "Qov'rin": "KOV"}, "‹Straße; ＱＯＶ’ＲＩＮʼS!›", "‹ROAD; KOVʼS!›"),
-        ({"Vela": "SHORT", "Vela Nova": "LONG"}, "Vela\u00a0 \tNova\n—  untouched", "LONG\n—  untouched"),
-        ({"Café": "CA-FAY", "각": "GAK", "Ffion": "FEE"}, "Cafe\u0301/각/ﬀion", "CA-FAY/GAK/FEE"),
-        ({"1": "ONE", "2": "TWO", "Vela": "NAME", "Vela .": "BAD"}, "½ Vela …", "½ NAME …"),
+        ({"Straße": "ROAD", "Qov'rin": "KOV"}, "‹Straße; ＱＯＶ’ＲＩＮʼS!›", "‹road; kovʼS!›"),
+        ({"Vela": "SHORT", "Vela Nova": "LONG"}, "Vela\u00a0 \tNova\n—  untouched", "long\n—  untouched"),
+        ({"Café": "CA-FAY", "각": "GAK", "Ffion": "FEE"}, "Cafe\u0301/각/ﬀion", "ca-fay/gak/fee"),
+        ({"1": "ONE", "2": "TWO", "Vela": "NAME", "Vela .": "BAD"}, "½ Vela …", "½ name …"),
         ({"Ari": "BASE", "Ari's": "EXACT", "Ari!": "BANG", "[Ari]": "TAG"},
-         "ARI’S, ARI！ [ARI] Ariʼsibling", "EXACT, BANG TAG BASEʼsibling"),
-        ({"Ari's": "EXACT", "Ari": "BASE"}, "ＡＲＩ｀Ｓ and Ari", "EXACT and BASE"),
-        ({"Ari": "BASE"}, "‹ＡＲＩ＇Ｓ›", "‹BASE＇Ｓ›"),
-        ({"Μαΐα": "MY-A"}, "‹ΜΑΪ\u0301Α / μαϊ\u0301α!›", "‹MY-A / MY-A!›"),
-        ({"Ari": "NAME"}, "¯Ari ¨Ari a\u0308Ari", "¯NAME ¨NAME a\u0308Ari"),
-        ({"Ari": "NAME", "Ari!": "BANG", "[Ari]": "TAG"}, "Ari!Bex x[Ari]y xAri!", "BANGBex xTAGy xAri!"),
-        ({"I": "EYE", "Ari": "NAME"}, "ı I i İ İAri a\u0338Ari Ari", "ı EYE EYE İ İAri a\u0338Ari NAME"),
+         "ARI’S, ARI！ [ARI] Ariʼsibling", "exact, bang tag baseʼsibling"),
+        ({"Ari's": "EXACT", "Ari": "BASE"}, "ＡＲＩ｀Ｓ and Ari", "exact and base"),
+        ({"Ari": "BASE"}, "‹ＡＲＩ＇Ｓ›", "‹base＇Ｓ›"),
+        ({"Μαΐα": "MY-A"}, "‹ΜΑΪ\u0301Α / μαϊ\u0301α!›", "‹my-a / my-a!›"),
+        ({"Ari": "NAME"}, "¯Ari ¨Ari a\u0308Ari", "¯name ¨name a\u0308Ari"),
+        ({"Ari": "NAME", "Ari!": "BANG", "[Ari]": "TAG"}, "Ari!Bex x[Ari]y xAri!", "bangBex xtagy xAri!"),
+        ({"I": "EYE", "Ari": "NAME"}, "ı I i İ İAri a\u0338Ari Ari", "ı eye eye İ i\u0307ari a\u0338Ari name"),
     ],
 )
 def test_unicode_matching_uses_exact_source_spans(tmp_path: Path, entries: dict[str, str], source: str, expected: str) -> None:
@@ -147,14 +147,14 @@ def test_pronounce_text_longest_match_first() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
         write_lexicon(project, {"Rob": "RAHB", "Robinton": "ROB-in-ton"})
-        assert pronounce_text("Robinton met Rob.", project) == "ROB-in-ton met RAHB."
+        assert pronounce_text("Robinton met Rob.", project) == "robinton met rahb."
 
 
 def test_pronounce_text_word_boundaries_protect_substrings() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
         write_lexicon(project, {"Pern": "PERN"})
-        assert pronounce_text("Pernese dragons on Pern.", project) == "Pernese dragons on PERN."
+        assert pronounce_text("Pernese dragons on Pern.", project) == "Pernese dragons on pern."
 
 
 def test_pronounce_text_is_single_pass_and_idempotent() -> None:
@@ -164,7 +164,7 @@ def test_pronounce_text_is_single_pass_and_idempotent() -> None:
         # re-matched and re-replaced during the same render
         write_lexicon(project, {"Mavi": "MAH-vee", "Menolly": "MEH-nol-lee Mavi"})
         once = pronounce_text("Menolly and Mavi.", project)
-        assert once == "MEH-nol-lee Mavi and MAH-vee."
+        assert once == "meh-nol-lee Mavi and mah-vee."
         # rendering the SAME original text again yields the same result
         assert pronounce_text("Menolly and Mavi.", project) == once
 
@@ -284,17 +284,17 @@ def test_explicit_same_spoken_variant_links_both_cast_owners(tmp_path: Path, exp
     }
     path.write_text(json.dumps(document))
     before = (source.read_bytes(), path.read_bytes(), cast.read_bytes())
-    expected = explicit or "KEV-rin"
+    expected = "keh-vrin" if explicit else "kev-rin"
     assert ensure_lexicon(child) == entries
     assert pronunciation._draft_names(child) == []
-    assert pronounce_text("Qev-rin / Qevrin / Qev / Harbor Master", child) == f"{expected} / KEV-rin / Qev / Harbor Master"
+    assert pronounce_text("Qev-rin / Qevrin / Qev / Harbor Master", child) == f"{expected} / kev-rin / Qev / Harbor Master"
     assert lexicon_digest(child) != previous
     assert (source.read_bytes(), path.read_bytes(), cast.read_bytes()) == before
 
     descendant = tmp_path / "descendant"
     write_series_parent(descendant, child)
     write_characters(descendant, {"local-id": "Qev-rin"})
-    assert pronounce_text("Qev-rin", descendant) == (explicit or "Qev-rin")
+    assert pronounce_text("Qev-rin", descendant) == ("keh-vrin" if explicit else "Qev-rin")
 
     # A same-looking cast ID is not sufficient: changing the verified owner's
     # name makes the declaration invalid instead of inventing a new mapping.
@@ -312,7 +312,7 @@ def test_metadata_aliases_are_not_implicitly_lexicon_entries(tmp_path: Path) -> 
     inputs = [lexicon, cast, child / "series.json"]
     before = [path.read_bytes() for path in inputs]
     assert ensure_lexicon(child) == {}
-    assert pronounce_text("ＱＯＶ’ＲＩＮ Qovie Q", child) == "KOV KO-VEE Q"
+    assert pronounce_text("ＱＯＶ’ＲＩＮ Qovie Q", child) == "kov ko-vee Q"
     assert not (child / LEXICON_FILE).exists()
     assert [path.read_bytes() for path in inputs] == before
 
@@ -326,9 +326,9 @@ def test_effective_lexicon_inherits_parent_and_child_overrides() -> None:
         write_series_parent(child, parent)
         write_lexicon(child, {"Pern": "PURN"})
         merged = effective_lexicon(child)
-        assert merged[fold_name("Menolly")] == "MEH-nol-lee"  # inherited
-        assert merged[fold_name("Pern")] == "PURN"  # child override wins
-        assert pronounce_text("Menolly on Pern.", child) == "MEH-nol-lee on PURN."
+        assert merged[fold_name("Menolly")] == "meh-nol-lee"  # inherited
+        assert merged[fold_name("Pern")] == "purn"  # child override wins
+        assert pronounce_text("Menolly on Pern.", child) == "meh-nol-lee on purn."
 
 
 def test_effective_lexicon_parent_cycle_fails_closed() -> None:
@@ -428,7 +428,7 @@ def test_plan_chapter_applies_respelling_to_synthesis_only(tmp_path: Path) -> No
     _, _, jobs, line_meta = plan_chapter(script, project / "audio", project / "voices", {"narrator"})
     assert len(jobs) == 1
     # synthesis input is respelled; display/timeline text keeps the spelling
-    assert jobs[0]["text"] == "MEH-nol-lee sang a ballad for the weyr."
+    assert jobs[0]["text"] == "meh-nol-lee sang a ballad for the weyr."
     assert line_meta[0]["text"] == "Menolly sang a ballad for the weyr."
     assert jobs[0]["display_text"] == line_meta[0]["text"]
 
@@ -456,7 +456,7 @@ def test_plan_chapter_lexicon_edit_invalidates_cached_line(tmp_path: Path) -> No
         json.dumps(
             {
                 "display_text": line,
-                "synthesis_text": "MEH-nol-lee sang a ballad for the weyr.",
+                "synthesis_text": "meh-nol-lee sang a ballad for the weyr.",
                 "speaker": "narrator",
                 "lexicon_digest": lexicon_digest(project),
             }
@@ -469,10 +469,10 @@ def test_plan_chapter_lexicon_edit_invalidates_cached_line(tmp_path: Path) -> No
     assert line_path.exists()
     stale_wav, stale_binding = line_path.read_bytes(), sidecar.read_bytes()
     # edit one respelling: the cached wav is invalidated BEFORE the shortcut
-    write_lexicon(project, {"Menolly": "meh-NOL-lee"})
+    write_lexicon(project, {"Menolly": "meh-NOH-lee"})
     _, _, jobs, _ = plan_chapter(script, audio_dir, project / "voices", {"narrator"})
     assert len(jobs) == 1
-    assert jobs[0]["text"] == "meh-NOL-lee sang a ballad for the weyr."
+    assert jobs[0]["text"] == "meh-noh-lee sang a ballad for the weyr."
     assert jobs[0]["output_path"] == line_path  # stale WAV is scheduled, not deleted
     assert line_path.read_bytes() == stale_wav
     assert sidecar.read_bytes() == stale_binding
@@ -489,7 +489,7 @@ def test_plan_chapter_stale_sidecar_text_invalidates(tmp_path: Path) -> None:
         json.dumps(
             {
                 "display_text": "Someone else sang.",
-                "synthesis_text": "MEH-nol-lee sang a ballad for the weyr.",
+                "synthesis_text": "meh-nol-lee sang a ballad for the weyr.",
                 "speaker": "narrator",
                 "lexicon_digest": lexicon_digest(project),
             }
@@ -542,7 +542,7 @@ def test_unicode_audio_plan_keeps_canonical_bytes_and_expires_v2_digest(tmp_path
     _synthesize_line(paths[0], {**jobs[0], "text": line, "lexicon_digest": previous_digest})
     old_receipt = paths[0].with_suffix(".json").read_bytes()
     _, _, jobs, line_meta = plan_chapter(script, audio, voices, {"narrator"})
-    assert jobs[0]["text"] == "ROAD; KOV’S,  unchanged."
+    assert jobs[0]["text"] == "road; kov’S,  unchanged."
     assert jobs[0]["display_text"] == line_meta[0]["text"] == line
     assert jobs[0]["lexicon_digest"] == lexicon_digest(project) != previous_digest
     assert paths[0].with_suffix(".json").read_bytes() == old_receipt
@@ -618,12 +618,12 @@ def test_write_boundary_sidecar_binds_exact_inputs(tmp_path: Path) -> None:
     bound = json.loads(line_paths[0].with_suffix(".json").read_text(encoding="utf-8"))
     assert bound == {
         "display_text": line,
-        "synthesis_text": "MEH-nol-lee sang a ballad for the weyr.",
+        "synthesis_text": "meh-nol-lee sang a ballad for the weyr.",
         "speaker": "narrator",
         "lexicon_digest": lexicon_digest(project),
     }
     # lexicon edit still invalidates the line bound at the write boundary
-    write_lexicon(project, {"Menolly": "meh-NOL-lee"})
+    write_lexicon(project, {"Menolly": "meh-NOH-lee"})
     _, _, jobs2, _ = plan_chapter(script, audio_dir, project / "voices", {"narrator"})
     assert len(jobs2) == 1
     assert jobs2[0]["output_path"] == line_paths[0]
@@ -642,12 +642,12 @@ def test_inherited_digest_changes_when_grandparent_is_edited(tmp_path: Path, loc
     before = lexicon_digest(child)
     assert before and before == lexicon_digest(child)
     assert effective_lexicon(child) == {
-        "velari": "veh-LAH-ree" if local is None else "veh-LAR-ee",
-        "qevrin": "KEV-rin",
+        "velari": "veh-lah-ree" if local is None else "veh-lar-ee",
+        "qevrin": "kev-rin",
     }
     write_lexicon(ancestor, {"Velari": "veh-LAIR-ee", "Qevrin": "KEH-vrin"})
     assert lexicon_digest(child) != before
-    assert pronounce_text("Qevrin waits.", child) == "KEH-vrin waits."
+    assert pronounce_text("Qevrin waits.", child) == "keh-vrin waits."
 
 
 def test_normal_audio_step_reuses_then_rebuilds_parent_bound_chapter() -> None:
@@ -680,7 +680,7 @@ def test_normal_audio_step_reuses_then_rebuilds_parent_bound_chapter() -> None:
         script.write_text(source_line, encoding="utf-8")
         audio = project / "audio"
         chapter, _, jobs, _ = plan_chapter(script, audio, project / "voices", {"narrator"})
-        assert jobs[0]["text"] == "KEV-rin waits." and jobs[0]["lexicon_digest"]
+        assert jobs[0]["text"] == "kev-rin waits." and jobs[0]["lexicon_digest"]
         line = jobs[0]["output_path"]
         write_line_wav(line, b"\0\0" * 2400, _Pcm, jobs[0])
         assert not pronunciation_cache_current(project)
@@ -700,7 +700,7 @@ def test_normal_audio_step_reuses_then_rebuilds_parent_bound_chapter() -> None:
         parent_lexicon = write_lexicon(parent, {"Qev’rin": "keh-VRIN"})
         assert not pronunciation_cache_current(project)
         _, _, new_jobs, _ = plan_chapter(script, audio, project / "voices", {"narrator"})
-        assert new_jobs[0]["text"] == "keh-VRIN waits."
+        assert new_jobs[0]["text"] == "keh-vrin waits."
         assert new_jobs[0]["lexicon_digest"] != jobs[0]["lexicon_digest"]
         assert line.read_bytes() == old_wav
         assert line.with_suffix(".json").read_bytes() == old_sidecar
@@ -737,7 +737,7 @@ def test_only_uninherited_names_are_proposed_and_existing_overrides_stay_pinned(
     before = pinned.read_bytes()
     assert ensure_lexicon(child) == {"Qevʼrin": "keh-VRIN"}
     assert pinned.read_bytes() == before
-    assert pronounce_text("Qev’rin waits.", child) == "keh-VRIN waits."
+    assert pronounce_text("Qev’rin waits.", child) == "keh-vrin waits."
 
 
 def test_removing_last_inherited_lexicon_does_not_reuse_previously_bound_audio(tmp_path: Path) -> None:
@@ -813,7 +813,7 @@ def test_audiobook_pipeline_completed_steps_and_authored_mix_refresh(tmp_path: P
     script = _prepare_synthetic_audiobook(project, parent)
     source = tmp_path / "synthetic.txt"
     source.write_text("Velari waits.\n")
-    _seed_audio_line(project, script, 24000, "veh-LAR-ee waits.")
+    _seed_audio_line(project, script, 24000, "veh-lar-ee waits.")
     m4b = run_audiobook_pipeline(source, project)
     assert "Synthesized 1 audio segments" in capsys.readouterr().out
     intro = project / "audio" / "00-intro.wav"
@@ -833,7 +833,7 @@ def test_audiobook_pipeline_completed_steps_and_authored_mix_refresh(tmp_path: P
         assemble_m4b(project, "Velari Waits", "Ada Tester", require_generated_cover=True)
     assert m4b.read_bytes() == m4b_before
     assert receipt.read_bytes() == mix_before
-    _seed_audio_line(project, script, 36000, "veh-LAIR-ee waits.")
+    _seed_audio_line(project, script, 36000, "veh-lair-ee waits.")
     assert run_audiobook_pipeline(source, project) == m4b
     assert "Synthesized 1 audio segments" in capsys.readouterr().out
     assert wav_duration(intro) == 1.5
@@ -890,7 +890,7 @@ def test_plain_m4b_receipt_binds_selected_chapter_bytes(tmp_path: Path) -> None:
     later = script.with_name("01-later.jsonl")
     later.write_text(script.read_text())
     for item in (script, later):
-        _seed_audio_line(project, item, 24000, "veh-LAR-ee waits.")
+        _seed_audio_line(project, item, 24000, "veh-lar-ee waits.")
     intro, _ = synthesize_all_chapters(project)
     orphan = intro.with_name("00-aaa-orphan.wav")
     make_tone_wav(orphan, seconds=0.4)
@@ -926,8 +926,8 @@ def test_plain_m4b_receipt_binds_selected_chapter_bytes(tmp_path: Path) -> None:
         ("Pi\u00ademur spoke.", "Pee-mur spoke."),
         ("P-O-L-X; X-P-O-L; U-S-A.", "P-O-L-X; X-P-O-L; U-S-A."),
         ("A lone figure saw P. Ol.", "A lone figure saw P. Ol."),
-        ("Qev-rin spoke; Q e v r i n nodded.", "Keh-vren spoke; KEV-rin nodded."),
-        ("Auvra told Keln and Elara.", "Auvra told Keln and a-LAR-ah."),
+        ("Qev-rin spoke; Q e v r i n nodded.", "Keh-vren spoke; kev-rin nodded."),
+        ("Auvra told Keln and Elara.", "Auvra told Keln and a-lar-ah."),
     ],
 )
 def test_fragmented_names_at_narration_boundary(tmp_path: Path, text: str, expected: str) -> None:
@@ -947,7 +947,7 @@ def test_fragment_repair_changes_only_spoken_audio_input(tmp_path: Path) -> None
     _, _, jobs, _ = plan_chapter(script, tmp_path / "audio", tmp_path / "voices", {"narrator", "other"})
     assert [(job["speaker"], job["text"], job["display_text"]) for job in jobs] == [
         ("narrator", "Pohl called Auvra.", "P-o-l called Auvra."),
-        ("other", "NASA replied.", "NASA replied."),
+        ("other", "nasa replied.", "NASA replied."),
     ]
     assert script.read_text(encoding="utf-8") == source
 
@@ -980,12 +980,135 @@ def test_fragment_repair_reuses_only_unchanged_cached_audio(tmp_path: Path) -> N
         ("Less a dragon than a lizard.", "Less a dragon than a lizard."),
         ("past the manor a mile away", "past the manor a mile away"),
         # genuine damage to the same names is still repaired
-        ("L essa smiled.", "LESS-uh smiled."),
-        ("L e s s a smiled.", "LESS-uh smiled."),
-        ("Les\u00adsa smiled.", "LESS-uh smiled."),
-        ("Mano\u00adra waited.", "muh-NOR-uh waited."),
+        ("L essa smiled.", "less-uh smiled."),
+        ("L e s s a smiled.", "less-uh smiled."),
+        ("Les\u00adsa smiled.", "less-uh smiled."),
+        ("Mano\u00adra waited.", "muh-nor-uh waited."),
     ],
 )
 def test_fragment_repair_leaves_article_prose_alone(tmp_path: Path, text: str, expected: str) -> None:
     write_lexicon(tmp_path, {"Lessa": "LESS-uh", "Manora": "muh-NOR-uh"})
     assert pronounce_text(text, tmp_path) == expected
+
+@pytest.mark.parametrize("source", ["Jaxom", "J-A-X-om", "Jax om", "Ja xom", "Ja xo m", "jax om"])
+def test_uppercase_stress_and_all_known_internal_breaks_are_spoken_as_name(tmp_path: Path, source: str) -> None:
+    path = write_lexicon(tmp_path, {"Jaxom": "JAX-om"})
+    before = path.read_bytes()
+    assert pronounce_text(source, tmp_path) == "jaxom"
+    assert path.read_bytes() == before
+
+
+def test_plain_tts_uses_no_uppercase_runs_only_final_speech_is_changed(tmp_path: Path) -> None:
+    write_lexicon(tmp_path, {"Jaxom": "JAX-om", "Menolly": "MEH-nol-lee", "Qevrin": "teh-GEL-an",
+                             "Auvra": "A-W-vra", "Keln": "K E L N"})
+    authored = "Jaxom, Menolly, Qevrin, Auvra, Keln; NASA JAXom ÉÉ I."
+    expected = "jaxom, meh-nol-lee, teh-gel-an, Auvra, Keln; nasa jaxom éé I."
+    script = tmp_path / "01-chapter.jsonl"
+    source = json.dumps({"narrator": authored}) + "\n"
+    script.write_text(source)
+    _, _, jobs, meta = plan_chapter(script, tmp_path / "audio", tmp_path / "voices", {"narrator"})
+    assert jobs[0]["text"] == expected
+    assert jobs[0]["display_text"] == meta[0]["text"] == authored
+    assert script.read_text() == source
+    # Single ordinary capitals and all lowercase prose remain unchanged.
+    assert pronounce_text("A woman said I know.", tmp_path) == "A woman said I know."
+
+
+def test_cast_display_names_without_lexicon_repair_only_unambiguous_names(tmp_path: Path) -> None:
+    write_characters(tmp_path, {"jaxom": "Jaxom", "lessa": "Lessa", "inside": "Inside",
+                                "marsha": "Marsha", "mar": "Mar"})
+    text = "Jax om and Ja xom; much less a trace; in side; Mar sha; NASA."
+    assert pronounce_text(text, tmp_path) == "jaxom and jaxom; much less a trace; in side; Mar sha; nasa."
+    assert pronounce_text("Jaxom and lower case prose.", tmp_path) == "Jaxom and lower case prose."
+
+
+def test_inherited_cast_plain_spelling_is_only_used_for_fragments(tmp_path: Path) -> None:
+    parent, child = tmp_path / "parent", tmp_path / "child"
+    write_characters(parent, {"jaxom": "Jaxom"})
+    write_series_parent(child, parent)
+    assert pronounce_text("Jax om; Jaxom.", child) == "jaxom; Jaxom."
+
+
+def test_v4_uppercase_line_receipt_replans_only_changed_speech(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from src.audio_synth import write_line_wav
+    script = tmp_path / "01-chapter.jsonl"
+    script.write_text('{"narrator":"Jaxom."}\n{"narrator":"Everyone waved."}\n{"narrator":"NASA."}\n')
+    write_lexicon(tmp_path, {"Jaxom": "JAX-om"})
+    args = (script, tmp_path / "audio", tmp_path / "voices", {"narrator"})
+    _, paths, jobs, _ = plan_chapter(*args)
+    params = SimpleNamespace(sampwidth=2, nchannels=1, framerate=24000, nframes=200)
+    old_texts = ["JAX-om.", "Everyone waved.", "NASA."]
+    for job, prior in zip(jobs, old_texts, strict=True):
+        write_line_wav(job["output_path"], b"\x01\x00" * 200, params,
+                       {**job, "text": prior, "lexicon_digest": "a" * 64})
+    before = [path.read_bytes() for path in paths]
+    _, _, pending, _ = plan_chapter(*args)
+    assert [job["text"] for job in pending] == ["jaxom.", "nasa."]
+    assert [path.read_bytes() for path in paths] == before
+
+
+def test_no_lexicon_global_case_requires_line_and_chapter_provenance(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from src.audio_synth import (
+        _chapter_cache_current,
+        _publish_chapter,
+        spoken_lexicon,
+        write_line_wav,
+    )
+    script = tmp_path / "01-chapter.jsonl"
+    script.write_text('{"narrator":"NASA."}\n{"narrator":"Ordinary prose."}\n')
+    args = (script, tmp_path / "audio", tmp_path / "voices", {"narrator"})
+    chapter, paths, jobs, meta = plan_chapter(*args)
+    params = SimpleNamespace(sampwidth=2, nchannels=1, framerate=24000, nframes=200)
+    for path in paths:
+        write_line_wav(path, b"\x01\x00" * 200, params)
+    write_line_wav(chapter, b"\x01\x00" * 400, params)
+    pronunciation_module = pronunciation.resolve_pronunciation(tmp_path)
+    assert not _chapter_cache_current(chapter, "", allow_missing_timeline=True, script=script,
+                                      pronunciation=pronunciation_module)
+    _, _, jobs, meta = plan_chapter(*args)
+    assert [job["text"] for job in jobs] == ["nasa."]
+    write_line_wav(paths[0], b"\x01\x00" * 200, params, jobs[0])
+    _publish_chapter(chapter, paths, meta, "", spoken_lexicon(script, pronunciation_module))
+    assert _chapter_cache_current(chapter, "", script=script, pronunciation=pronunciation_module)
+    assert not plan_chapter(*args)[2]
+
+def test_previous_chapter_fingerprint_carries_only_identical_whole_speech(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from src.audio_synth import (
+        _carry_unaffected_chapter,
+        spoken_lexicon,
+        write_line_wav,
+    )
+    write_lexicon(tmp_path, {"Jaxom": "JAX-om", "Lambda": "Lam-da"})
+    current = pronunciation.resolve_pronunciation(tmp_path)
+    params = SimpleNamespace(sampwidth=2, nchannels=1, framerate=24000, nframes=200)
+    cases = [
+        ("unchanged", "Lambda waited.", [["Lambda", "Lam-da"]], True),
+        ("lexicon-case", "Jaxom waited.", [["Jaxom", "JAX-om"]], False),
+        ("global-case", "NASA waited.", [], False),
+        ("name-join", "Jax om waited.", [], False),
+    ]
+    for label, text, previous_replacements, carry in cases:
+        script = tmp_path / f"{label}.jsonl"
+        script.write_text(json.dumps({"narrator": text}) + "\n")
+        chapter = tmp_path / f"{label}.wav"
+        write_line_wav(chapter, b"\x01\x00" * 200, params)
+        prior_hash = hashlib.sha256(b"pronounce-match-v3\0pronounce-render-v4\0")
+        prior_hash.update(json.dumps(previous_replacements).encode())
+        timeline = chapter.with_suffix(".timeline.json")
+        old = {"lexicon_digest": "a"*64, "spoken_lexicon_sha256": prior_hash.hexdigest()}
+        timeline.write_text(json.dumps(old))
+        original_wav = chapter.read_bytes()
+        _carry_unaffected_chapter(chapter, script, current)
+        result = json.loads(timeline.read_text())
+        if carry:
+            assert result["lexicon_digest"] == current.digest
+            assert result["spoken_lexicon_sha256"] == spoken_lexicon(script, current)
+        else:
+            assert result == old
+        assert chapter.read_bytes() == original_wav

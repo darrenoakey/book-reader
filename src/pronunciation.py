@@ -17,8 +17,9 @@ keys fail closed rather than picking an arbitrary winner.
 The content digest (``lexicon_digest``) is computed from the actual edited
 file bytes throughout the series chain plus the matching/rendering algorithm version, so any human edit
 changes every derived cache identity BEFORE any cache shortcut. A production
-with no lexicon digest to exactly "" and behaves byte-identically to a
-lexicon-free pipeline.
+with no lexicon has the empty digest; the final speech policy still
+normalizes uppercase runs and repairs validated cast fragments. Changed
+speech is bound separately without invalidating untouched legacy audio.
 """
 
 from __future__ import annotations
@@ -42,8 +43,12 @@ LEXICON_FORMAT = "pronunciation-lexicon-v1"
 # algorithm versions
 # These strings are part of the digest: changing the matching or rendering
 # semantics must invalidate cached audio even when the entries are unchanged.
-MATCH_VERSION = "pronounce-match-v3"
-RENDER_VERSION = "pronounce-render-v4"
+MATCH_VERSION = "pronounce-match-v4"
+PREVIOUS_MATCH_VERSION = "pronounce-match-v3"
+RENDER_VERSION = "pronounce-render-v5"
+# Chapter fingerprints can compare current spoken replacements against the
+# exact previous algorithm prefix, only if final whole speech is unchanged.
+PREVIOUS_RENDER_VERSION = "pronounce-render-v4"
 
 # ##################################################################
 # name normalization
@@ -53,6 +58,10 @@ _MAX_PARENT_DEPTH = 32
 # Ordinary punctuation and line breaks are not evidence of a damaged name.
 _FRAGMENT_GAP = r"[ \u00ad\u2010\u2011-]+"
 _FRAGMENT_SPLIT = re.compile(_FRAGMENT_GAP)
+# Ordinary grammatical words cannot supply convincing evidence of a split
+# invented name. Explicit matching aliases still win before fragment repair.
+_PROSE_WORDS = frozenset(["a", "i", "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we", "all", "and", "any", "are", "but", "can", "did", "for", "had", "has", "her", "him", "his", "how", "its", "may", "not", "now", "one", "our", "out", "own", "per", "saw", "say", "see", "she", "some", "than", "that", "the", "them", "then", "they", "this", "those", "too", "two", "was", "were", "what", "when", "who", "why", "will", "with", "you", "your", "into", "over", "just", "like", "only", "from", "more", "most", "much", "less", "very", "away", "here", "there", "thing", "things", "side"])
+_UPPER_SPEECH_TOKEN = re.compile(r"(?<![A-Za-z])[A-Z]+(?![A-Za-z])")
 _SPELLED_PARTS = re.compile(r"(?<![\w'’])[A-Za-z](?:[ .\u2010\u2011-]+[A-Za-z](?![\w'’]))+")
 
 
@@ -186,15 +195,19 @@ class Pronunciation:
     entries: dict[str, str]
     pattern: re.Pattern | None
     fragmented_pattern: re.Pattern | None = None
+    fragment_entries: dict[str, str] | None = None
 
     def replacements(self, text: str) -> Iterator[tuple[int, int, str]]:
         """Yield nonoverlapping replacements as original-text offsets and respellings."""
         exact = _replacements(text, self.entries, self.pattern)
         if self.fragmented_pattern is None:
             return exact
-        return _merge_matches(exact, _fragment_matches(text, self.entries, self.fragmented_pattern))
+        return _merge_matches(exact, _fragment_matches(
+            text, self.fragment_entries if self.fragment_entries is not None else self.entries, self.fragmented_pattern,
+        ))
 
-    def render(self, text: str) -> str:
+    def substituted(self, text: str) -> str:
+        """Lexicon-only intermediate; preserve nonmatching source verbatim."""
         out: list[str] = []
         cursor = 0
         for start, end, respelling in self.replacements(text):
@@ -203,14 +216,52 @@ class Pronunciation:
         out.append(text[cursor:])
         return "".join(out)
 
+    def render(self, text: str) -> str:
+        # Final plain-TTS input, including non-lexicon prose. Never apply
+        # this policy to canonical display text, script JSONL or timeline.
+        return normalize_uppercase_runs(self.substituted(text))
+
+
+def normalize_uppercase_runs(text: str) -> str:
+    """Lower consecutive Unicode uppercase letters; leave single capitals."""
+    out: list[str] = []
+    start = index = 0
+    while index < len(text):
+        if not (text[index].isalpha() and text[index].isupper()):
+            index += 1
+            continue
+        end, count = index + 1, 1
+        while end < len(text):
+            char = text[end]
+            if char.isalpha() and char.isupper():
+                count += 1
+            elif not unicodedata.category(char).startswith("M"):
+                break
+            end += 1
+        if count >= 2:
+            out.extend((text[start:index], text[index:end].lower()))
+            start = end
+        index = end
+    out.append(text[start:])
+    return "".join(out)
+
 
 def resolve_pronunciation(project: Path) -> Pronunciation:
     project = Path(project)
     directories = [project, *_parent_chain(project)]
     sources = [_read_lexicon(directory / LEXICON_FILE) for directory in directories]
-    if not any(sources):
-        return Pronunciation("", {}, None)
     cast = [_cast_owners(directory, required=False) for directory in directories]
+    # Only validated cast display names, never routing IDs or aliases. The
+    # nearest cast is authoritative; explicit inherited lexicon entries
+    # override this fragmented-only plain-spelling fallback.
+    fallback: dict[str, str] = {}
+    for owners in reversed(cast):
+        for name in owners.values():
+            key = fold_name(name)
+            if re.fullmatch(r"[a-z]{3,32}", key):
+                fallback[key] = name.lower()
+    if not any(sources):
+        return Pronunciation("", {}, None, _fragment_pattern(fallback), fallback)
     merged: dict[str, str] = {}
     for source in reversed(sources):
         if source is not None:
@@ -227,7 +278,12 @@ def resolve_pronunciation(project: Path) -> Pronunciation:
             raw = source.raw if source is not None else b""
             digest.update(len(raw).to_bytes(8, "big"))
             digest.update(raw)
-    return Pronunciation(digest.hexdigest(), merged, _pattern_for(merged), _fragment_pattern(merged))
+    fallback = {key: value for key, value in fallback.items() if key not in merged}
+    if fallback:
+        digest.update(b"fragment-cast-v1\0")
+        digest.update(json.dumps(sorted(fallback.items()), ensure_ascii=False).encode())
+    fragments = {**fallback, **merged}
+    return Pronunciation(digest.hexdigest(), merged, _pattern_for(merged), _fragment_pattern(fragments), fragments)
 
 
 def lexicon_digest(project: Path) -> str:
@@ -285,7 +341,7 @@ def _replacements(
         pos = end
 
 def _speakable(name: str, respelling: str) -> str:
-    """Do not feed letter-by-letter guesses from the generated lexicon to TTS."""
+    """Convert authored respellings to speakable plain text, never initials."""
     # Two or more isolated letters are an explicit spelling sequence. Also
     # catch a lone consonant separated from a larger phonetic syllable, but
     # keep ordinary vowels in respellings such as "a-DEE-va".
@@ -294,7 +350,20 @@ def _speakable(name: str, respelling: str) -> str:
         len(parts) > 1 and any(len(part) == 1 and part.lower() in "bcdfghjklmnpqrstvxz" for part in parts)
     ):
         return name
-    return respelling
+    # Plain-text TTS may interpret all-cap stress markers as an initialism:
+    # JAX-om becomes J-A-X-om. Lower only whole uppercase letter tokens in
+    # approved lexicon respellings, never canonical source/prose, mixed-case
+    # words or an explicit spelling fallback. Preserve the actual letters
+    # and syllable boundaries; plain text has no reliable stress markup.
+    spoken = _UPPER_SPEECH_TOKEN.sub(lambda match: match.group().lower(), respelling)
+    # If the only pronunciation change was a syllable break in the exact
+    # author's name, remove that artificial break too (JAX-om -> jaxom).
+    # A genuinely different phonetic spelling keeps its vowel/syllable cues.
+    if re.fullmatch(r"[A-Za-z]+(?:[-‐‑][A-Za-z]+)+", spoken):
+        joined = re.sub(r"[-‐‑]", "", spoken)
+        if fold_name(joined) == fold_name(name):
+            return joined.lower()
+    return spoken
 
 
 def _fragment_pattern(entries: dict[str, str]) -> re.Pattern | None:
@@ -320,8 +389,18 @@ def _fragment_matches(
         # "A lone" and "I van..." can be ordinary prose, not a split name.
         # Likewise never silently join multiple whole words on whitespace.
         separators = _FRAGMENT_SPLIT.findall(raw)
-        if all(sep.isspace() for sep in separators) and (
-            parts[0] in {"A", "a", "I", "i"} or not any(len(part) == 1 for part in parts)
+        spaces_only = all(sep.isspace() for sep in separators)
+        has_singleton = any(len(part) == 1 for part in parts)
+        if spaces_only and parts[0] in {"A", "a", "I", "i"}:
+            continue
+        # Known unusual names can be split at ANY internal position, not
+        # just one-letter OCR drop caps (Jax om / Ja xom). Refuse a join
+        # if a component is grammatical prose, an independently known
+        # name, or a separately title-cased word. Exact source boundaries
+        # and the one exact effective lexicon spelling are still required.
+        if spaces_only and not has_singleton and (
+            any(part.casefold() in _PROSE_WORDS or fold_name(part) in entries for part in parts)
+            or any(part[0].isupper() and not part.isupper() for part in parts[1:])
         ):
             continue
         # A spaced one-letter English word beside a real word is prose, wherever
@@ -335,7 +414,7 @@ def _fragment_matches(
             continue
         # A typographic dash is ambiguous without a singleton (unless it is a
         # discretionary soft hyphen). Genuine known hyphenated names stay exact.
-        if not any(len(part) == 1 for part in parts) and "\u00ad" not in raw:
+        if not spaces_only and not has_singleton and "\u00ad" not in raw:
             continue
         # Do not repair just part of a longer spelling chain, e.g. P-O-L-X.
         start, end = match.span()
@@ -507,8 +586,8 @@ def _verified_variants(
 
 # ##################################################################
 # respelling proposal prompt
-# Breeze-style plain-text respellings: syllable-hyphenated, stressed syllable
-# in CAPS. One name per entry; never a phonetic alphabet the engine can't read.
+# Plain-text respellings: lowercase syllable-hyphenated words, never uppercase
+# stress markup or individual letter sequences (the engine may spell them).
 def build_prompt(names: list[str]) -> str:
     listed = "\n".join(f"- {name}" for name in names)
     return (
@@ -516,8 +595,8 @@ def build_prompt(names: list[str]) -> str:
         "reads plain text (no SSML, no IPA). For each name below, propose ONE respelling that makes an "
         "English TTS voice say it correctly.\n\n"
         "Rules:\n"
-        "- Respell with plain English letters, hyphenating syllables, e.g. Menolly -> MEH-nol-lee.\n"
-        "- Capitalize the stressed syllable.\n"
+        "- Respell with plain English letters, hyphenating syllables, e.g. Menolly -> meh-nol-lee.\n"
+        "- Use lowercase syllables; do not capitalize stress or spell individual letters.\n"
         "- Keep every name a plausible spoken word; never use numbers, symbols or phonetic alphabets.\n"
         "- If the plain spelling is already said correctly, repeat it unchanged.\n"
         "- Return ONLY the requested JSON object.\n\n"

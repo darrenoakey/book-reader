@@ -343,7 +343,7 @@ def _run_pipeline_locked(
     from src.voice_assets import require_audio_binding
 
     require_audio_binding(output_dir, output_dir / "audio", tts_engine.engine_name())
-    from src.pronunciation import ensure_lexicon, lexicon_digest
+    from src.pronunciation import ensure_lexicon, lexicon_digest, resolve_pronunciation
 
     audio_complete = is_step_complete(output_dir, "audio")
     audio_current = audio_complete and pronunciation_cache_current(output_dir)
@@ -372,6 +372,7 @@ def _run_pipeline_locked(
         audio_current and is_step_complete(output_dir, "m4b")
         and not m4b_has_pronunciation_binding(output_dir)
         and not lexicon_digest(output_dir)
+        and resolve_pronunciation(output_dir).render(title) == title
     ):
         print_skip("M4B already assembled")
         m4b_path = output_dir / f"{output_dir.name}.m4b"

@@ -539,7 +539,17 @@ def _announce_cache_valid(announce_path: Path, identity: dict) -> bool:
         return False
     receipt = _announce_receipt(announce_path)
     if "synthesis_text" in identity:
-        return receipt == {**identity, "wav_sha256": _sha256(announce_path)}
+        expected = {**identity, "wav_sha256": _sha256(announce_path)}
+        if receipt == expected:
+            return True
+        # Like line receipts, a prior verified lexicon digest may identify
+        # the identical speech input. Keep its actual provenance rather
+        # than re-synthesizing unchanged announcements on a render bump.
+        previous = receipt.get("lexicon_digest")
+        return (
+            isinstance(previous, str) and (previous == "" or re.fullmatch(r"[0-9a-f]{64}", previous) is not None)
+            and receipt == {**expected, "lexicon_digest": previous}
+        )
     return receipt == identity
 
 
@@ -784,6 +794,10 @@ def assemble_m4b(
         if max_chapters > 0:
             chapter_files = chapter_files[:max_chapters]
     announcements = _announcement_plan(title, chapter_files, pronunciation)
+    pronunciation_bound = pronunciation_bound or any(
+        _announce_needs_binding(identity, _announce_receipt(path))
+        for path, identity in announcements.items()
+    )
     if not pronunciation_cache_current(output_dir, digest, max_chapters, pronunciation=pronunciation):
         raise ValueError("stale pronunciation audio; rerun the audio step before assembling M4B")
     if pronunciation_bound:
